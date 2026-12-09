@@ -1,6 +1,6 @@
 ;;; max.el --- Browse MAX conversations in Emacs -*- lexical-binding: t; -*-
 
-;; Version: 0.5.1
+;; Version: 0.6.0
 ;; Package-Requires: ((emacs "27.1") (transient "0.3.0"))
 ;; Keywords: comm
 
@@ -11,6 +11,8 @@
 ;;; Code:
 
 (require 'button)
+(require 'browse-url)
+(require 'goto-addr)
 (require 'json)
 (require 'notifications nil t)
 (require 'seq)
@@ -31,6 +33,10 @@
   "WireCat profile used to open personal MAX conversations."
   :type 'string)
 
+(defcustom max-chat-history-limit 200
+  "Number of recent messages to load in each chat buffer."
+  :type 'natnum)
+
 (defcustom max-self-display-name "Вы"
   "Name shown next to your own messages in MAX chat buffers."
   :type 'string)
@@ -49,9 +55,37 @@
 (defvar-local max--refresh-function nil)
 (defvar-local max--pending-request nil)
 
-(defun max--cli-list (arguments callback)
-  "Run WireCat with ARGUMENTS and pass the result items to CALLBACK."
-  (unless (process-live-p max--pending-request)
+(defun max--cli-response (process target output errors callback)
+  "Deliver PROCESS's JSON response from OUTPUT or ERRORS to CALLBACK in TARGET."
+  (unwind-protect
+      (when (buffer-live-p target)
+	(with-current-buffer target
+	  (when (eq process max--pending-request)
+	    (setq max--pending-request nil)
+	    (condition-case err
+		(if (and (eq (process-status process) 'exit)
+			 (zerop (process-exit-status process)))
+		    (save-current-buffer
+		      (funcall callback
+			       (with-current-buffer output
+				 (goto-char (point-min))
+				 (json-parse-buffer :null-object nil))))
+		  (let ((detail (with-current-buffer errors
+				  (goto-char (point-min))
+				  (ignore-errors
+				    (gethash "message" (gethash "error" (json-parse-buffer)))))))
+		    (error "%s" (or detail (format "WireCat завершился с кодом %s"
+						   (process-exit-status process))))))
+	      (error (message "MAX: %s" (error-message-string err))))
+	    (when (and max--refresh-queued (not max--pending-request))
+	      (setq max--refresh-queued nil)
+	      (max-refresh)))))
+    (kill-buffer output)
+    (kill-buffer errors)))
+
+(defun max--cli-request (arguments callback)
+  "Run WireCat with ARGUMENTS and pass the JSON response to CALLBACK."
+  (unless max--pending-request
     (let ((program (or (executable-find max-cli-program)
                        (user-error "WireCat MAX CLI не найден: %s" max-cli-program)))
           (target (current-buffer))
@@ -61,47 +95,37 @@
           (setq max--pending-request
                 (make-process
                  :name "max-cli"
-                 :command (append (list program max--live-profile)
-                                  arguments '("--json"))
+		 :command (append (list program max--live-profile "--json") arguments)
                  :buffer output :stderr errors
                  :connection-type 'pipe :coding 'utf-8-unix :noquery t
                  :sentinel
                  (lambda (process _event)
-                   (when (memq (process-status process) '(exit signal))
-                     (unwind-protect
-                         (when (buffer-live-p target)
-                           (with-current-buffer target
-                             (when (eq process max--pending-request)
-                               (setq max--pending-request nil)
-                               (condition-case err
-                                   (if (zerop (process-exit-status process))
-                                       (let* ((response
-                                               (with-current-buffer output
-                                                 (goto-char (point-min))
-                                                 (json-parse-buffer :null-object nil)))
-                                              (items (and (hash-table-p response)
-                                                          (gethash "items" response))))
-                                         (unless (vectorp items)
-                                           (error "Неожиданный формат ответа WireCat"))
-                                         (funcall callback (append items nil)))
-                                     (error "WireCat завершился с кодом %s. Проверь профиль командой max %s account show"
-                                            (process-exit-status process) max--live-profile))
-                                 (error (message "MAX: %s" (error-message-string err)))))))
-                       (kill-buffer output)
-                       (kill-buffer errors))
-                     (when (buffer-live-p target)
-                       (with-current-buffer target
-                         (when max--refresh-queued
-                           (setq max--refresh-queued nil)
-                           (max-refresh))))))))
+		   (when (memq (process-status process) '(exit signal failed))
+		     (max--cli-response process target output errors callback)))))
         (error
          (kill-buffer output)
          (kill-buffer errors)
          (signal (car err) (cdr err)))))))
 
+(defun max--cli-list (arguments callback)
+  "Run WireCat with ARGUMENTS and pass the result items to CALLBACK."
+  (max--cli-request
+   arguments
+   (lambda (response)
+     (let ((items (and (hash-table-p response) (gethash "items" response))))
+       (unless (vectorp items)
+	 (error "Неожиданный формат ответа WireCat"))
+       (funcall callback (append items nil))))))
+
+(defvar-local max--sticker-images nil
+  "Cached sticker images or load errors in the current chat.")
+
 (defun max-refresh ()
   "Refresh conversations or messages in the current MAX buffer."
   (interactive)
+  (when (and (called-interactively-p 'interactive) (derived-mode-p 'max-chat-mode))
+    (setq max--sticker-images
+          (seq-filter (lambda (entry) (consp (cdr entry))) max--sticker-images)))
   (if max--refresh-function
       (funcall max--refresh-function)
     (revert-buffer)))
@@ -137,7 +161,7 @@ When ALL is non-nil, refresh every open conversation."
   (dolist (buffer (max--live-buffers profile))
     (with-current-buffer buffer
       (when (or all (null max--chat-id) (member max--chat-id ids))
-        (if (process-live-p max--pending-request)
+	(if max--pending-request
             (setq max--refresh-queued t)
           (condition-case err
               (max-refresh)
@@ -249,9 +273,12 @@ When ALL is non-nil, refresh every open conversation."
     map)
   "Keymap for the MAX chat list.")
 
+(defvar-local max--chat-entries nil)
+(defvar-local max--chat-filter "")
+
 (define-derived-mode max-chat-list-mode tabulated-list-mode "MAX Chats"
   "Browse MAX conversations."
-  (setq tabulated-list-format [("Чат" 34 t) ("Непрочитанные" 15 nil)]
+  (setq tabulated-list-format [("Чат" 34 t) ("Непрочитанные" 15 nil) ("Уведомления" 12 nil)]
         tabulated-list-padding 2)
   (tabulated-list-init-header))
 
@@ -379,7 +406,7 @@ When ALL is non-nil, refresh every open conversation."
 	 (entries (with-current-buffer
 		      (or (get-buffer (format "*MAX %s*" max--live-profile))
 			  (current-buffer))
-		    tabulated-list-entries))
+		    max--chat-entries))
 	 (choices (mapcar (lambda (entry)
 			    (cons (format "%s [%s]" (aref (cadr entry) 0) (car entry))
 				  (car entry)))
@@ -644,8 +671,6 @@ Read WireCat's error from ERRORS if sending failed."
        (unless max--compose-send-process (kill-buffer errors))
        (signal (car err) (cdr err))))))
 
-(defvar-local max--sticker-images nil
-  "Sticker images or failed attempts for the current chat history.")
 (defvar-local max--sticker-download nil)
 
 (defun max--sticker-ranges (function)
@@ -684,28 +709,35 @@ Read WireCat's error from ERRORS if sending failed."
   "Apply PROCESS output for URL in CHAT.  Report failures for MANUAL requests."
   (unwind-protect
       (when (buffer-live-p chat)
-        (let ((image
-               (when (and (eq (process-status process) 'exit)
-                          (zerop (process-exit-status process)))
-                 (with-current-buffer output
-                   (let* ((bytes (buffer-string))
-                          (type (image-type-from-data bytes)))
-                     (when (memq type '(png gif jpeg webp))
-                       (ignore-errors
-                         (create-image bytes type t :max-width 160 :max-height 160))))))))
+        (let ((result
+               (condition-case err
+                   (progn
+                     (unless (and (eq (process-status process) 'exit)
+                                  (zerop (process-exit-status process)))
+                       (error "curl завершился с кодом %s" (process-exit-status process)))
+                     (with-current-buffer output
+                       (let* ((bytes (buffer-string))
+                              (type (image-type-from-data bytes)))
+                         (unless (and (memq type '(png gif jpeg webp))
+                                      (image-type-available-p type))
+                           (error "Emacs не распознал поддерживаемую картинку (%s байт)"
+                                  (length bytes)))
+                         (or (create-image bytes type t :max-width 160 :max-height 160)
+                             (error "Emacs не смог создать изображение %s" type)))))
+                 (error (error-message-string err)))))
           (with-current-buffer chat
             (when (eq process max--sticker-download)
               (setq max--sticker-download nil)
-              (setf (alist-get url max--sticker-images nil nil #'equal) image)
-              (when image
-                (let ((inhibit-read-only t))
-                  (max--sticker-ranges
-                   (lambda (start end current-url)
-                     (when (equal current-url url)
-                       (put-text-property start end 'display image))))))
-              (when (and manual (null image))
-                (message "MAX: не удалось показать стикер (curl: %s)"
-                         (process-exit-status process)))
+              (setf (alist-get url max--sticker-images nil nil #'equal) result)
+              (let ((inhibit-read-only t))
+                (max--sticker-ranges
+                 (lambda (start end current-url)
+                   (when (equal current-url url)
+                     (if (stringp result)
+                         (put-text-property start end 'help-echo result)
+                       (put-text-property start end 'display result))))))
+              (when (and manual (stringp result))
+                (message "MAX: %s" result))
               (max--load-next-sticker)))))
     (kill-buffer output)))
 
@@ -731,57 +763,88 @@ Read WireCat's error from ERRORS if sending failed."
        (if manual (signal (car err) (cdr err))
          (message "MAX: %s" (error-message-string err)))))))
 
+(defun max--web-url-p (url)
+  "Return non-nil if URL is an HTTP or HTTPS address."
+  (and (stringp url) (string-match-p (rx string-start (or "http://" "https://")
+                                         (+ (not (any space cntrl))) string-end) url)))
+
+(defun max--link-text (label url)
+  "Make LABEL open URL in the browser."
+  (propertize (if (and (stringp label) (not (string-empty-p label))) label url)
+              'max-link-url url 'button t 'category 'default-button
+              'keymap button-map 'face 'link 'mouse-face 'highlight
+              'follow-link t 'help-echo url
+              'action (lambda (button) (browse-url (button-get button 'max-link-url)))))
+
+(defun max--linkify (text)
+  "Make web addresses in TEXT clickable, retaining surrounding punctuation."
+  (let ((result (copy-sequence text)) (start 0))
+    (while (string-match goto-address-url-regexp text start)
+      (let* ((begin (match-beginning 0))
+             (end (match-end 0))
+             (url (substring text begin end)))
+        (setq start end)
+        (when (max--web-url-p url)
+          (while (and (string-suffix-p ")" url)
+                      (> (seq-count (lambda (ch) (= ch ?\))) url)
+                         (seq-count (lambda (ch) (= ch ?\()) url)))
+            (setq url (substring url 0 -1)))
+          (add-text-properties begin (+ begin (length url))
+                               (text-properties-at 0 (max--link-text url url)) result))))
+    result))
+
+(defun max--sticker-text (attachment)
+  "Format a sticker ATTACHMENT for a chat buffer."
+  (let ((url (gethash "url" attachment)))
+    (if (and (stringp url) (string-prefix-p "https://" url))
+        (let ((label (propertize "[Стикер]" 'max-sticker-url url
+                                 'button t 'category 'default-button
+                                 'keymap button-map 'mouse-face 'highlight
+                                 'action #'max--open-sticker
+                                 'follow-link t 'help-echo "Показать стикер")))
+          (when-let* ((image (cdr (assoc url max--sticker-images))))
+            (put-text-property 0 (length label)
+                               (if (stringp image) 'help-echo 'display) image label))
+          label)
+      "[Стикер]")))
+
 (defun max--message-body (item)
-  "Format the text and sticker attachments in ITEM."
-  (let ((text (gethash "text" item))
-        (stickers nil))
+  "Format message text, shared links, keyboard links and stickers in ITEM."
+  (let* ((text (gethash "text" item))
+         (parts (when (and (stringp text) (not (string-empty-p text)))
+                  (list (max--linkify text))))
+         (inline-urls (let ((start 0) (body (car parts)) urls)
+                        (while (< start (length body))
+                          (push (get-text-property start 'max-link-url body) urls)
+                          (setq start (next-property-change start body (length body))))
+                        urls)))
     (seq-doseq (attachment (gethash "attachments" item))
-      (when (equal (gethash "kind" attachment) "sticker")
-        (let ((url (gethash "url" attachment)))
-          (push (if (and (stringp url) (string-prefix-p "https://" url))
-                    (let ((label (propertize "[Стикер]" 'max-sticker-url url
-                                             'button t 'category 'default-button
-                                             'keymap button-map 'mouse-face 'highlight
-                                             'action #'max--open-sticker
-                                             'follow-link t 'help-echo "Показать стикер")))
-                      (when-let* ((image (cdr (assoc url max--sticker-images))))
-                        (put-text-property 0 (length label) 'display image label))
-                      label)
-                  "[Стикер]")
-                stickers))))
-    (if stickers
-        (mapconcat #'identity
-                   (append (unless (or (null text) (string-empty-p text)) (list text))
-                           (nreverse stickers))
-                   " ")
-      (or text "[Сообщение без текста]"))))
+      (pcase (gethash "kind" attachment)
+        ("sticker" (push (max--sticker-text attachment) parts))
+        ((or "share" "link")
+         (let ((url (gethash "url" attachment)))
+           (when (and (max--web-url-p url)
+                      (not (member url inline-urls)))
+             (push (max--link-text (gethash "title" attachment) url) parts))))
+        ("inline_keyboard"
+         (seq-doseq (row (gethash "buttons" attachment))
+           (seq-doseq (button row)
+             (let ((url (gethash "url" button)))
+               (when (and (equal (gethash "kind" button) "link") (max--web-url-p url))
+                 (push (max--link-text (gethash "text" button) url) parts))))))))
+    (if parts (mapconcat #'identity (nreverse parts) " ") "[Сообщение без текста]")))
 
-(defun max--copy-sticker-buttons (source)
-  "Synchronize sticker button properties in this chat with SOURCE."
-  (remove-text-properties (point-min) (point-max)
-                          '(max-sticker-url nil button nil category nil action nil keymap nil mouse-face nil
-                            follow-link nil help-echo nil display nil))
-  (let ((target (current-buffer)))
-    (with-current-buffer source
-      (max--sticker-ranges
-       (lambda (start end _url)
-         (let ((properties (text-properties-at start)))
-           (with-current-buffer target
-             (add-text-properties start end properties))))))))
-
-(defun max--copy-message-ids (source)
-  "Update message IDs even when displayed text is unchanged from SOURCE."
-  (remove-text-properties (point-min) (point-max) '(max-message-id nil))
+(defun max--copy-chat-properties (source)
+  "Synchronize generated text properties even when SOURCE has the same text."
   (let ((target (current-buffer)))
     (with-current-buffer source
       (let ((start (point-min)))
-	(while (< start (point-max))
-	  (let ((end (next-single-property-change start 'max-message-id nil (point-max)))
-		(id (get-text-property start 'max-message-id)))
-	    (when id
-	      (with-current-buffer target
-		(put-text-property start end 'max-message-id id)))
-	    (setq start end)))))))
+        (while (< start (point-max))
+          (let ((end (next-property-change start nil (point-max)))
+                (properties (text-properties-at start)))
+            (with-current-buffer target
+              (set-text-properties start end properties))
+            (setq start end)))))))
 
 (defun max--render-chat (title messages &optional ids)
   "Display TITLE and MESSAGES with optional message IDS in the chat buffer."
@@ -800,31 +863,138 @@ Read WireCat's error from ERRORS if sending failed."
           (let ((inhibit-read-only t))
             (with-suppressed-warnings ((obsolete replace-buffer-contents))
               (replace-buffer-contents source 0.05))
-            (max--copy-sticker-buttons source)
-	    (max--copy-message-ids source)
+            (max--copy-chat-properties source)
             (when initial (goto-char (point-min)))))))
     (max--load-next-sticker)))
+
+(defun max--print-chat-list ()
+  "Display chat entries that match the current search."
+  (let ((pattern (regexp-quote max--chat-filter))
+	(case-fold-search t))
+    (setq tabulated-list-entries
+	  (seq-filter (lambda (entry)
+			(or (string-match-p pattern (car entry))
+			    (string-match-p pattern (aref (cadr entry) 0))))
+		      max--chat-entries))
+    (setq mode-line-process
+	  (unless (string-empty-p max--chat-filter)
+	    (format " [фильтр: %s]" (replace-regexp-in-string "%" "%%" max--chat-filter))))
+    (tabulated-list-print t t)
+    (when (and max--chat-entries (null tabulated-list-entries))
+      (message "MAX: нет подходящих чатов"))))
+
+(defun max-search-chats (query)
+  "Filter chats by the literal text QUERY in their titles or IDs."
+  (interactive (list (read-string "Поиск чатов (пусто — все): " max--chat-filter)))
+  (setq max--chat-filter (string-trim query))
+  (max--print-chat-list))
 
 (defun max--refresh-chat-list ()
   "Request the list of conversations for the buffer's WireCat profile."
   (max--cli-list
    '("chats" "list" "--all")
    (lambda (items)
-     (setq tabulated-list-entries
+     (setq max--chat-entries
            (mapcar (lambda (chat)
                      (let ((id (format "%s" (gethash "id" chat)))
                            (title (gethash "title" chat))
-                           (unread (gethash "unread_count" chat)))
+			   (unread (gethash "unread_count" chat))
+			   (muted (gethash "muted" chat)))
                        (list id (vector (if (stringp title) title id)
-                                        (if (numberp unread) (number-to-string unread) "—")))))
+					(if (numberp unread) (number-to-string unread) "—")
+					(pcase muted
+					  ('t "Выключены")
+					  (':false "Включены")
+					  (_ "—"))))))
                    items))
-     (tabulated-list-print t t)
+     (max--print-chat-list)
      (unless items (message "MAX: список диалогов пуст")))))
+
+(defun max--require-live-chat-list ()
+  "Ensure the current chat list can accept a WireCat request."
+  (unless (and (derived-mode-p 'max-chat-list-mode) max--live-profile)
+    (user-error "Открой список через M-x max-live-chats"))
+  (when max--pending-request
+    (user-error "Дождись завершения текущего запроса MAX")))
+
+(define-derived-mode max-contacts-mode tabulated-list-mode "MAX Contacts"
+  "Display MAX contacts that match a search."
+  (setq tabulated-list-format [("Имя" 34 t) ("Имя пользователя" 23 t) ("ID" 22 nil)]
+	tabulated-list-padding 2)
+  (tabulated-list-init-header))
+
+(defun max-search-contacts (query)
+  "Find existing contacts by name, username or ID matching QUERY."
+  (interactive (list (read-string "Имя, @username или ID контакта: ")))
+  (max--require-live-chat-list)
+  (let ((profile max--live-profile)
+	(pattern (regexp-quote (string-remove-prefix "@" (string-trim query)))))
+    (max--cli-list
+     '("contacts" "list" "--all" "--no-input" "--no-record")
+     (lambda (items)
+       (let ((case-fold-search t)
+	     entries)
+	 (dolist (item items)
+	   (let* ((id (format "%s" (gethash "id" item)))
+		  (name (gethash "name" item))
+		  (display (or (gethash "display_name" item) (gethash "alias" item) name id))
+		  (username (gethash "username" item))
+		  (handles (append (gethash "usernames" item) nil)))
+	     (when (seq-some (lambda (field)
+			       (and (stringp field) (string-match-p pattern field)))
+			     (append (list display name (gethash "alias" item) username id) handles))
+	       (push (list id (vector display (or username (car handles) "—") id)) entries))))
+	 (let ((buffer (get-buffer-create (format "*MAX контакты %s*" profile))))
+	   (with-current-buffer buffer
+	     (max-contacts-mode)
+	     (setq tabulated-list-entries (nreverse entries))
+	     (tabulated-list-print))
+	   (pop-to-buffer buffer)
+	   (unless entries (message "MAX: контакты не найдены"))))))))
+
+(defun max--manage-chat (command success &optional confirm)
+  "Run chat COMMAND at point and report SUCCESS.  Ask CONFIRM before deletion."
+  (max--require-live-chat-list)
+  (let* ((id (tabulated-list-get-id))
+	 (title (and id (aref (tabulated-list-get-entry) 0))))
+    (unless id (user-error "Выбери чат в списке"))
+    (when (or (not confirm)
+	      (yes-or-no-p (format "Удалить чат «%s» [%s] из твоего аккаунта MAX? " title id)))
+      (max--cli-request
+       (append (list "chats" command "--no-input" "--no-record")
+	       (when confirm '("--allow-dangerous"))
+	       (list "--" id))
+       (lambda (_response)
+	 (when confirm
+	   (setq max--chat-entries (assoc-delete-all id max--chat-entries))
+	   (max--print-chat-list))
+	 (setq max--refresh-queued t)
+	 (message "MAX: %s — %s" success title))))))
+
+(defun max-delete-chat ()
+  "Delete the selected chat from the connected MAX account."
+  (interactive)
+  (max--manage-chat "delete" "чат удалён" t))
+
+(defun max-mark-chat-read ()
+  "Mark the selected chat read in MAX."
+  (interactive)
+  (max--manage-chat "mark-read" "чат отмечен прочитанным"))
+
+(defun max-mute-chat ()
+  "Mute notifications for the selected chat in MAX."
+  (interactive)
+  (max--manage-chat "mute" "уведомления выключены"))
+
+(defun max-unmute-chat ()
+  "Unmute notifications for the selected chat in MAX."
+  (interactive)
+  (max--manage-chat "unmute" "уведомления включены"))
 
 (defun max--refresh-messages (id title)
   "Request the latest messages in conversation ID with TITLE."
   (max--cli-list
-   (list "messages" "list" id "--limit" "50")
+   (list "messages" "list" id "--limit" (number-to-string max-chat-history-limit))
    (lambda (items)
      (max--render-chat
       title
@@ -868,7 +1038,8 @@ Read WireCat's error from ERRORS if sending failed."
   (interactive)
   (let ((buffer (get-buffer-create (format "*MAX %s*" max-cli-profile))))
     (with-current-buffer buffer
-      (unless (derived-mode-p 'max-chat-list-mode)
+      (unless (and (derived-mode-p 'max-chat-list-mode)
+		   (= (length tabulated-list-format) 3))
         (max-chat-list-mode))
       (setq max--live-profile max-cli-profile
             max--refresh-function #'max--refresh-chat-list)
@@ -883,22 +1054,29 @@ Read WireCat's error from ERRORS if sending failed."
   (let ((buffer (get-buffer-create "*MAX*")))
     (with-current-buffer buffer
       (max-chat-list-mode)
-      (setq max--refresh-function (lambda () (tabulated-list-print t))
-            tabulated-list-entries
+      (setq max--refresh-function #'max--print-chat-list
+	    max--chat-entries
             (mapcar (lambda (chat)
                       (list (car chat)
                             (vector (nth 1 chat)
-                                    (number-to-string (nth 2 chat)))))
+				    (number-to-string (nth 2 chat)) "—")))
                     max--demo-chats))
-      (tabulated-list-print))
+      (max--print-chat-list))
     (pop-to-buffer buffer)))
 
 (transient-define-prefix max-chat-list-menu ()
-			 "Show MAX chat list commands."
-			 [["Диалоги"
-			   ("RET" "Открыть чат" max-open-chat)
-			   ("g" "Обновить список" max-refresh)
-			   ("q" "Закрыть окно" quit-window)]])
+  "Show MAX chat list commands."
+  [["Диалоги"
+    ("RET" "Открыть чат" max-open-chat)
+    ("/" "Фильтр чатов" max-search-chats)
+    ("g" "Обновить список" max-refresh)
+    ("q" "Закрыть окно" quit-window)]
+   ["Управление" :if-non-nil max--live-profile
+    ("C" "Найти контакт" max-search-contacts)
+    ("R" "Отметить прочитанным" max-mark-chat-read)
+    ("M" "Выключить уведомления" max-mute-chat)
+    ("U" "Включить уведомления" max-unmute-chat)
+    ("D" "Удалить чат" max-delete-chat)]])
 
 (transient-define-prefix max-chat-menu ()
 			 "Show commands for the current MAX conversation."
@@ -965,6 +1143,12 @@ Read WireCat's error from ERRORS if sending failed."
 			   ("C-c C-c" "Отправить" max-send-message)
 			   ("C-c C-k" "Свернуть" quit-window)]])
 
+(define-key max-chat-list-mode-map (kbd "/") #'max-search-chats)
+(define-key max-chat-list-mode-map (kbd "C") #'max-search-contacts)
+(define-key max-chat-list-mode-map (kbd "R") #'max-mark-chat-read)
+(define-key max-chat-list-mode-map (kbd "M") #'max-mute-chat)
+(define-key max-chat-list-mode-map (kbd "U") #'max-unmute-chat)
+(define-key max-chat-list-mode-map (kbd "D") #'max-delete-chat)
 (define-key max-chat-list-mode-map (kbd "?") #'max-chat-list-menu)
 (define-key max-chat-mode-map (kbd "?") #'max-chat-menu)
 (define-key max-compose-mode-map (kbd "C-c ?") #'max-compose-menu)
