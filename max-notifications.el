@@ -11,6 +11,8 @@
 (defvar-local max--pending-notifications nil)
 (defvar max--mutes (make-hash-table :test #'equal))
 (defvar max--recent-events (make-hash-table :test #'equal))
+(defvar max--read-marks (make-hash-table :test #'equal)
+  "Per-profile tables of chat IDs and the latest read boundary per reader.")
 (defvar max--watchers (make-hash-table :test #'equal)
   "Active watch processes or reconnect timers, keyed by profile.")
 
@@ -108,6 +110,7 @@ When ALL is non-nil, refresh every open conversation."
       (remhash max--live-profile max--watchers)
       (remhash max--live-profile max--mutes)
       (remhash max--live-profile max--recent-events)
+      (remhash max--live-profile max--read-marks)
       (cond ((timerp watch) (cancel-timer watch))
 	    ((processp watch) (delete-process watch))))))
 
@@ -155,6 +158,20 @@ When ALL is non-nil, refresh every open conversation."
 	(with-current-buffer root (push (cons id title) max--pending-notifications))
       (unless (max--muted-p profile id) (max--notify title)))))
 
+(defun max--record-read (profile id data)
+  "Keep the latest valid read boundary from DATA for chat ID of PROFILE.
+The boundary is the time of a message, not the time it was opened."
+  (when-let* ((user (gethash "user_id" data))
+	      (time (max--time (gethash "up_to_time" data)))
+	      (table (or (gethash profile max--read-marks)
+			 (puthash profile (make-hash-table :test #'equal) max--read-marks))))
+    (let* ((marks (gethash id table))
+	   (key (format "%s" user))
+	   (old (assoc key marks)))
+      (when (and (not (string-empty-p key)) (or (not old) (time-less-p (cdr old) time)))
+	(if old (setcdr old time)
+	  (puthash id (cons (cons key time) marks) table))))))
+
 (defun max--watch-record (process record)
   "Apply one JSONL RECORD from PROCESS and coalesce list refreshes."
   (when (and (hash-table-p record) (equal (gethash "type" record) "item")
@@ -169,6 +186,8 @@ When ALL is non-nil, refresh every open conversation."
 	   (new (equal event "message")))
       (when id (setq id (format "%s" id)))
       (unless (and new (max--duplicate-p profile id (max--id item)))
+	(when (and id (equal event "read"))
+	  (max--record-read profile id data))
 	(when (and chat (gethash "muted" chat))
 	  (max--set-mute profile id (gethash "muted" chat) (gethash "muted_until" chat)))
 	(when (and id new item max-notify-new-messages

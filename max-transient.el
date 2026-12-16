@@ -21,6 +21,7 @@
 			  ["Управление" :if-non-nil max--live-profile
 			   ("S" "Поиск сообщений" max-search-all-messages)
 			   ("C" "Найти контакт" max-search-contacts)
+			   ("i" "О контакте" max-contact-info)
 			   ("R" "Отметить прочитанным" max-mark-chat-read)
 			   ("M" "Выключить уведомления" max-mute-chat)
 			   ("U" "Включить уведомления" max-unmute-chat)
@@ -45,6 +46,8 @@
 			   ("s" "Поиск в чате" max-search-messages)
 			   ("S" "Поиск везде" max-search-all-messages)]
 			  ["Навигация"
+			   ("i" "О контакте" max-contact-info :if-non-nil max--live-profile)
+			   ("I" "О сообщении" max-message-info)
 			   ("y" "Копировать" max-copy-message)
 			   ("b" "Ранее" max-load-older :if-non-nil max--live-profile)
 			   ("M->" "В конец" max-latest-messages)
@@ -147,6 +150,11 @@
 (define-key max-chat-mode-map (kbd "+") #'max-add-reaction)
 (define-key max-chat-mode-map (kbd "-") #'max-remove-reaction)
 (define-key max-chat-mode-map (kbd "y") #'max-copy-message)
+
+(define-key max-chat-list-mode-map (kbd "i") #'max-contact-info)
+(define-key max-contacts-mode-map (kbd "i") #'max-contact-info)
+(define-key max-chat-mode-map (kbd "i") #'max-contact-info)
+(define-key max-chat-mode-map (kbd "I") #'max-message-info)
 
 (provide 'max-transient)
 ;;; max-transient.el ends here

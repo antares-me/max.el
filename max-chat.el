@@ -32,6 +32,86 @@
 (defvar-local max--older-loaded nil)
 (defvar-local max--history-start nil)
 (defvar-local max--context-id nil)
+(defvar-local max--chat-kind nil)
+(defvar-local max--partner-id nil)
+
+(defface max-read '((t :inherit success :weight bold))
+  "Confirmed read receipts." :group 'max)
+
+(defun max--reader-ids (item)
+  "Return other users known to have read outgoing ITEM in this chat."
+  (when-let* (((max--mine-p item))
+	      (table (gethash max--live-profile max--read-marks))
+	      (marks (gethash max--chat-id table))
+	      (self (or (gethash "sender_id" item) (gethash "account" item)))
+	      (stamp (max--time (gethash "timestamp" item)))
+	      ((time-less-p 0 stamp)))
+    (cl-loop for (user . boundary) in marks
+	     unless (or (equal user (format "%s" self))
+			(equal user (gethash "account" item))
+			(and max--partner-id (not (equal max--partner-id user)))
+			(time-less-p boundary stamp))
+	     collect user)))
+
+(defun max--receipt (item &optional details)
+  "Return the outgoing status of ITEM, as a label or full text with DETAILS."
+  (when (max--mine-p item)
+    (let* ((delivery (gethash "delivery" item))
+	   (count (length (max--reader-ids item)))
+	   (read (or (> count 0) (equal delivery "read")))
+	   (group (and (> count 0) (not (equal max--chat-kind "dialog"))))
+	   (delivered (equal delivery "delivered"))
+	   (status (cond (group (format "Подтвердили прочтение: %d" count))
+			 (read "Прочитано")
+			 (delivered "Доставлено, прочтение не подтверждено")
+			 (t "Отправлено, данных о прочтении нет"))))
+      (if details status
+	(propertize (cond (group (format "✓✓ %d" count))
+			  (read "✓✓") (delivered "✓ доставлено") (t "✓"))
+		    'max-receipt t 'face (if read 'max-read 'max-time)
+		    'help-echo (concat status " · I — подробнее"))))))
+
+(defun max--refresh-receipts ()
+  "Update only the status spans, keeping point and the rest of the history intact."
+  (let ((inhibit-read-only t) (pos (point-min)))
+    (save-excursion
+      (while (setq pos (text-property-any pos (point-max) 'max-receipt t))
+	(let* ((end (next-single-property-change pos 'max-receipt nil (point-max)))
+	       (id (get-text-property pos 'max-message-id))
+	       (item (get-text-property pos 'max-item))
+	       (label (max--receipt item)))
+	  (unless (equal label (buffer-substring-no-properties pos end))
+	    (goto-char pos)
+	    (delete-region pos end)
+	    (insert label)
+	    (setq end (point))
+	    (add-text-properties pos end
+				 (list 'max-item item 'max-message-id id 'max-block-id id)))
+	  (setq pos end))))))
+
+(defun max--reader-name (user)
+  "Look up USER in the loaded history without fetching anyone's profile."
+  (let ((item (seq-find (lambda (m) (and (equal user (gethash "sender_id" m))
+					 (gethash "sender_name" m))) max--messages)))
+    (if item (format "%s [%s]" (max--one-line (max--sender item)) user)
+      (if (equal user max--partner-id) (format "%s [%s]" max--chat-title user)
+	(format "ID %s" user)))))
+
+(defun max-message-info ()
+  "Show message details, including known readers of an outgoing message."
+  (interactive)
+  (let* ((item (max--item-at-point))
+	 (status (max--receipt item t))
+	 (readers (max--reader-ids item)))
+    (max--show-details
+     "сообщение"
+     (concat (format "%s · %s\nID %s\n" (max--sender item)
+		     (max--format-time (gethash "timestamp" item) "%d.%m.%Y %H:%M:%S")
+		     (max--id item))
+	     (when status (concat "\n" status))
+	     (when readers
+	       (concat "\n\nПодтверждения от участников\n"
+		       (mapconcat #'max--reader-name readers "\n")))))))
 
 (defun max--sender-face (item)
   "Select a stable face for ITEM's author."
@@ -106,9 +186,11 @@
       (insert (max--message-body item)))
     (when (gethash "edited_at" item) (insert (propertize "  (изменено)" 'face 'max-time)))
     (when (and reactions (not (string-empty-p reactions))) (insert "  " reactions))
+    (when-let* ((receipt (max--receipt item))) (insert "  " receipt))
     (insert "\n")
-    (put-text-property block (point) 'max-block-id (max--id item))
-    (add-text-properties start (point) (list 'max-message-id (max--id item) 'max-item item))))
+    (let ((id (max--id item)))
+      (put-text-property block (point) 'max-block-id id)
+      (add-text-properties start (point) (list 'max-message-id id 'max-item item)))))
 
 (defun max--message-start (id)
   "Find the start of message ID in this buffer."
@@ -267,7 +349,8 @@ ITEMS contains the new history and UNREAD its first unread message."
 	 (old (and mid (seq-find (lambda (m) (equal (max--id m) mid)) max--messages)))
 	 (last (car (last max--messages))))
     (cond
-     ((member event '("read" "chat")) t)
+     ((equal event "read") (max--refresh-receipts) t)
+     ((equal event "chat") t)
      ((and max--context-id (equal event "message")) t)
      ((and max--pending-request (not max--messages)) nil)
      ((equal event "message")

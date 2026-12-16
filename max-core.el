@@ -117,8 +117,15 @@
    (or width 100) nil nil "…"))
 
 (defun max--time (stamp)
-  "Parse WireCat ISO time STAMP when present."
-  (and (stringp stamp) (ignore-errors (date-to-time stamp))))
+  "Parse WireCat ISO time STAMP, preserving milliseconds for read receipts."
+  (when (stringp stamp)
+    (ignore-errors
+      ;; Some Emacs versions discard fractional seconds in `date-to-time'.
+      (if (string-match (rx "." (group (= 3 digit)) "Z" string-end) stamp)
+	  (let ((ms (string-to-number (match-string 1 stamp)))
+		(seconds (concat (substring stamp 0 (match-beginning 0)) "Z")))
+	    (time-add (date-to-time seconds) (cons ms 1000)))
+	(date-to-time stamp)))))
 
 (defun max--format-time (stamp format)
   "Display STAMP in local time using FORMAT."

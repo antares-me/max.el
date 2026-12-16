@@ -207,7 +207,7 @@
 		 (should (equal args '("contacts" "show" "--hide-phone" "--" "1")))
 		 (funcall callback (json-parse-string "{\"item\":{\"chats\":[{\"kind\":\"group\",\"id\":\"3\"},{\"kind\":\"dialog\",\"id\":\"5\",\"title\":\"Имя\"}]}}"))))
 	      ((symbol-function 'max--open-conversation) (lambda (&rest args) args)))
-      (should (equal (max-open-contact) '("test" "5" "Имя"))))))
+      (should (equal (max-open-contact) '("test" "5" "Имя" nil "1"))))))
 
 (ert-deftest max-test-download-and-poll ()
   (max-test--chat
@@ -308,5 +308,116 @@
      (should (string-match-p "Переслано от Автор" (buffer-string)))
      (should (string-match-p "Текст" (buffer-string)))
      (should (equal (max--snippet (json-parse-string "{\"attachments\":[]}")) "[Без текста]")))))
+
+(ert-deftest max-test-delivery-status ()
+  (max-test--chat
+   (let ((item (max-test--message "1" "Сообщение" t)))
+     (should (equal (max--receipt item) "✓"))
+     (should (string-match-p "данных о прочтении нет" (max--receipt item t)))
+     (puthash "delivery" "delivered" item)
+     (should (equal "✓ доставлено" (max--receipt item)))
+     (puthash "delivery" "read" item)
+     (should (equal "✓✓" (max--receipt item)))
+     (puthash "sender_is_me" :false item)
+     (should-not (max--receipt item)))))
+
+(ert-deftest max-test-read-boundary-and-live-update ()
+  (max-test--chat
+   (let ((max--read-marks (make-hash-table :test #'equal))
+	 (a (max-test--message "1" "Первое" t))
+	 (b (max-test--message "2" "Второе" t))
+	 (process (make-pipe-process :name "max-read-test" :noquery t)))
+     (unwind-protect
+	 (progn
+	   (setq max--chat-kind "dialog" max--partner-id "7"
+		 max--refresh-function #'ignore max--event-function #'max--chat-event)
+	   (process-put process 'profile max--live-profile)
+	   (puthash "timestamp" "2026-03-15T10:01:00.001Z" b)
+	   (max--render-history (list a b))
+	   (cl-labels ((event (user time)
+			 (max--watch-record
+			  process
+			  (json-parse-string
+			   (format "{\"type\":\"item\",\"data\":{\"event\":\"read\",\"chat_id\":\"-92\",\"user_id\":\"%s\",\"up_to_time\":\"%s\"}}"
+				   user time)))))
+	     (event "8" "2026-03-15T10:02:00Z")
+	     (event "9" "2026-03-15T10:02:00Z")
+	     (event "7" "invalid")
+	     (should-not (string-match-p "✓✓" (buffer-string)))
+	     (event "7" "2026-03-15T10:01:00.000Z")
+	     (should (eobp))
+	     (should (string-match-p "Первое  ✓✓" (buffer-string)))
+	     (should-not (string-match-p "Второе  ✓✓" (buffer-string)))
+	     (goto-char (max--message-start "1"))
+	     (let ((pos (point)))
+	       (event "7" "2026-03-15T10:01:01Z")
+	       (event "7" "2026-03-15T10:00:00Z")
+	       (should (= pos (point)))
+	       (should (equal "1" (max--message-id-at-point))))
+	     (max--render-history (list a b))
+	     (should (string-match-p "Второе  ✓✓" (buffer-string)))
+	     (let ((max--live-profile "another")) (should-not (max--reader-ids a)))
+	     (let ((max--chat-id "-93")) (should-not (max--reader-ids a)))))
+       (when-let* ((timer (process-get process 'refresh-timer))) (cancel-timer timer))
+       (delete-process process)))))
+
+(ert-deftest max-test-group-readers ()
+  (max-test--chat
+   (let ((max--read-marks (make-hash-table :test #'equal))
+	 (item (max-test--message "1" "Объявление" t)))
+     (setq max--chat-kind "group")
+     (dolist (reader '("7" "8" "9" "9"))
+       (let ((data (make-hash-table :test #'equal)))
+	 (puthash "user_id" reader data)
+	 (puthash "up_to_time" "2026-03-15T11:00:00Z" data)
+	 (max--record-read max--live-profile max--chat-id data)))
+     (should (equal "✓✓ 2" (max--receipt item)))
+     (max--render-history (list (max-test--message "0") item))
+     (cl-letf (((symbol-function 'max--show-details) (lambda (_title body) body)))
+       (let ((details (max-message-info)))
+	 (should (string-match-p "Аня" details))
+	 (should (string-match-p "ID 9" details))))
+     (remhash "sender_id" item)
+     (should-not (max--reader-ids item))
+     (puthash "account" "8" item)
+     (should (= 2 (length (max--reader-ids item))))
+     (puthash "timestamp" "1970-01-01T00:00:00.000Z" item)
+     (should-not (max--reader-ids item)))))
+
+(ert-deftest max-test-contact-info ()
+  (max-test--chat
+   (let* ((contact (json-parse-string
+		    "{\"id\":\"7\",\"name\":\"Аня\",\"username\":\"anna\",\"usernames\":[\"anna\"],\"phone\":\"555555\",\"seen\":\"online\",\"description\":\"Привет\",\"chats\":[{\"kind\":\"group\",\"title\":\"Работа\"}]}"))
+	  (dialog (json-parse-string "{\"id\":\"-92\",\"kind\":\"dialog\",\"provider_metadata\":{\"partnerId\":\"7\"}}")))
+     (setq max--chat-kind "dialog" max--partner-id (max--dialog-partner dialog))
+     (max--render-history (list (max-test--message "1" "Моё" t)))
+     (cl-letf (((symbol-function 'max--cli-item)
+		(lambda (args cb)
+		  (should (equal args '("contacts" "show" "--hide-phone" "--" "7")))
+		  (funcall cb contact)))
+	       ((symbol-function 'max--show-details) (lambda (_title body) body)))
+       (let ((card (max-contact-info)))
+	 (dolist (word '("Аня" "@anna" "В сети" "Привет" "Работа"))
+	   (should (string-match-p word card)))
+	 (should-not (string-match-p "555555" card)))
+       (setq max--chat-kind "group" max--partner-id nil)
+       (should-error (max-contact-info) :type 'user-error)
+       (max--render-history (list (max-test--message "2")))
+       (should (string-match-p "Аня" (max-contact-info)))))))
+
+(ert-deftest max-test-contact-info-from-lists ()
+  (cl-letf (((symbol-function 'max--fetch-contact) (lambda (profile id) (list profile id))))
+    (with-temp-buffer
+      (max-contacts-mode)
+      (setq max--result-profile "contact-test" tabulated-list-entries '(("7" ["Аня" "—" "7"])))
+      (tabulated-list-print)
+      (should (equal '("contact-test" "7") (max-contact-info))))
+    (with-temp-buffer
+      (max-chat-list-mode)
+      (setq max--live-profile "list-test"
+	    max--chat-entries '(("4" ["Аня" "2" "—" nil "dialog" "7"])))
+      (max--print-chat-list)
+      (should (eq (key-binding (kbd "i")) 'max-contact-info))
+      (should (equal '("list-test" "7") (max-contact-info))))))
 
 ;;; max-tests.el ends here

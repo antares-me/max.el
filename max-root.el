@@ -265,7 +265,8 @@
 		     (if (numberp unread) (number-to-string unread) "—")
 		     (cond ((max--muted-p max--live-profile id) "Выключены")
 			   ((eq :false muted) "Включены") (t "—"))
-		     (gethash "last_message_at" chat) (gethash "kind" chat)))))
+		     (gethash "last_message_at" chat) (gethash "kind" chat)
+		     (max--dialog-partner chat)))))
 
 (defun max--parse-hit (hit)
   "Extract exact chat and message IDs from a WireCat MAX search HIT."
@@ -318,8 +319,8 @@
 		     (puthash "sender_is_me" (if (equal name "Вы") t :false) item)
 		     item)))
 
-(defun max--open-conversation (profile id title &optional unread)
-  "Open chat ID with TITLE and UNREAD count for PROFILE, or a demo if nil."
+(defun max--open-conversation (profile id title &optional unread partner)
+  "Open chat ID with TITLE and UNREAD count for PROFILE and optional PARTNER."
   (let ((buffer (get-buffer-create (if profile (format "*MAX %s: %s*" profile id)
 				     (format "*MAX: %s*" id)))))
     (with-current-buffer buffer
@@ -330,6 +331,8 @@
 	    max--event-function #'max--chat-event
 	    max--refresh-function (if profile #'max--refresh-messages
 				    (lambda () (max--render-history (max--demo-history id)))))
+      (cond (partner (setq max--chat-kind "dialog" max--partner-id partner))
+	    (profile (max--set-chat-identity profile id)))
       (if max--pending-request (setq max--refresh-queued t) (max-refresh))
       (when profile (max--enable-watch)))
     (pop-to-buffer buffer)
@@ -341,6 +344,112 @@
   (let* ((id (tabulated-list-get-id)) (row (cadr (assoc id max--chat-entries))))
     (unless row (user-error "Выбери чат в списке"))
     (max--open-conversation max--live-profile id (aref row 0) (string-to-number (aref row 1)))))
+
+(defun max--dialog-partner (chat)
+  "Read the partner's ID from a WireCat dialog, never from its chat ID."
+  (when-let* (((equal "dialog" (gethash "kind" chat)))
+	      (metadata (gethash "provider_metadata" chat))
+	      (id (or (gethash "partnerId" metadata) (gethash "partner_id" metadata))))
+    (format "%s" id)))
+
+(defun max--set-chat-identity (profile id)
+  "Remember the kind and partner of chat ID from PROFILE's list."
+  (when-let* ((root (max--root-buffer profile))
+	      (row (cadr (assoc id (buffer-local-value 'max--chat-entries root)))))
+    (setq max--chat-kind (aref row 4)
+	  max--partner-id (and (> (length row) 5) (aref row 5)))))
+
+(defun max--contact-text (item)
+  "Format the available contact details in ITEM without phone numbers."
+  (let* ((id (max--id item))
+	 (name (or (gethash "display_name" item) (gethash "alias" item)
+		   (gethash "name" item) id))
+	 (handles (delete-dups (delq nil (cons (gethash "username" item)
+					       (append (gethash "usernames" item) nil)))))
+	 (flags (gethash "flags" item))
+	 (registered (gethash "registered" item))
+	 (seen (gethash "seen" item))
+	 (groups (seq-filter (lambda (chat) (equal (gethash "kind" chat) "group"))
+			     (gethash "chats" item))))
+    (mapconcat
+     #'identity
+     (delq nil
+	   (list (concat (max--avatar name id max-sender-avatar-files) " "
+			 (propertize (max--one-line name) 'face 'bold)
+			 (when (and flags (eq t (gethash "bot" flags))) " · Бот"))
+		 (format "ID %s" id)
+		 (when (and (gethash "name" item) (not (equal name (gethash "name" item))))
+		   (concat "Имя в MAX: " (max--one-line (gethash "name" item))))
+		 (when handles
+		   (mapconcat (lambda (handle) (concat "@" (string-remove-prefix "@" handle)))
+			      handles "  "))
+		 (cond ((equal seen "online") (propertize "В сети" 'face 'success))
+		       ((max--time seen)
+			(concat "Последняя активность: " (max--format-time seen "%d.%m.%Y %H:%M"))))
+		 (when-let* ((date (and registered (gethash "at" registered)))
+			     ((max--time date)))
+		   (concat "Дата регистрации: " (max--format-time date "%d.%m.%Y")))
+		 (when-let* ((bio (gethash "description" item)))
+		   (concat "\n" (max--linkify bio)))
+		 (when (> (length groups) 0)
+		   (concat "\nОбщие группы\n"
+			   (mapconcat (lambda (chat)
+					(concat "• " (max--one-line (or (gethash "title" chat)
+									(max--id chat)))))
+				      groups "\n")))))
+     "\n")))
+
+(defun max--fetch-contact (profile id)
+  "Open the contact identified by ID in PROFILE."
+  (let ((max--live-profile profile))
+    (max--cli-item
+     (list "contacts" "show" "--hide-phone" "--" id)
+     (lambda (item)
+       (max--show-details (format "контакт %s/%s" profile id) (max--contact-text item))))))
+
+(defun max--lookup-partner (profile chat)
+  "Ask WireCat for CHAT's partner when PROFILE's list lacks the contact ID."
+  (max--cli-item
+   (list "chats" "show" "--" chat)
+   (lambda (item)
+     (let ((id (max--dialog-partner item)))
+       (unless id (user-error "WireCat не сообщил ID собеседника"))
+       (max--fetch-contact profile id)))))
+
+(defun max-contact-info ()
+  "Show the contact at point or the other person in a direct conversation."
+  (interactive)
+  (cond
+   ((derived-mode-p 'max-contacts-mode)
+    (max--fetch-contact max--result-profile (or (tabulated-list-get-id)
+						(user-error "Выбери контакт"))))
+   ((derived-mode-p 'max-chat-list-mode)
+    (max--require-live-chat-list)
+    (let* ((chat (tabulated-list-get-id))
+	   (row (cadr (assoc chat max--chat-entries))))
+      (unless row (user-error "Выбери чат"))
+      (unless (equal (aref row 4) "dialog")
+	(user-error "Открой группу и нажми i на сообщении участника"))
+      (if-let* ((id (and (> (length row) 5) (aref row 5))))
+	  (max--fetch-contact max--live-profile id)
+	(max--lookup-partner max--live-profile chat))))
+   (t
+    (max--require-live-chat)
+    (let* ((item (get-text-property (max--message-position) 'max-item))
+	   (dialog (equal max--chat-kind "dialog"))
+	   (sender (and item (not (max--mine-p item))
+			(not (eq t (gethash "sender_is_chat" item)))
+			(gethash "sender_id" item)))
+	   (id (or max--partner-id sender
+		   (when dialog
+		     (cl-loop for other in max--messages
+			      when (and (eq :false (gethash "sender_is_me" other))
+					(gethash "sender_id" other))
+			      return (gethash "sender_id" other))))))
+      (cond (id (max--fetch-contact max--live-profile id))
+	    ((or dialog (not max--chat-kind))
+	     (max--lookup-partner max--live-profile max--chat-id))
+	    (t (user-error "Выбери сообщение другого участника")))))))
 
 (defun max-open-contact ()
   "Resolve a contact's existing direct conversation by ID."
@@ -355,7 +464,8 @@
 				 (gethash "chats" item))))
 	   (unless dialog (user-error "У контакта нет доступного личного чата"))
 	   (max--open-conversation profile (max--id dialog)
-				   (or (gethash "title" dialog) (gethash "name" item) id))))))))
+				   (or (gethash "title" dialog) (gethash "name" item) id)
+				   nil id)))))))
 
 (define-derived-mode max-search-mode tabulated-list-mode "MAX Search"
   "Browse message search results."
@@ -421,6 +531,7 @@
       (let ((buffer (get-buffer-create (format "*MAX контекст %s: %s/%s*" profile chat mid))))
 	(with-current-buffer buffer
 	  (unless (derived-mode-p 'max-chat-mode) (max-chat-mode))
+	  (max--set-chat-identity profile chat)
 	  (setq max--live-profile profile max--chat-id chat max--chat-title title
 		max--context-id mid
 		max--event-function #'max--chat-event
