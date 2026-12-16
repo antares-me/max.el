@@ -1,0 +1,192 @@
+;;; max-notifications.el --- Live MAX events and notifications -*- lexical-binding: t; -*-
+
+;;; Code:
+
+(require 'max-cli)
+(require 'xml)
+(require 'ring)
+
+(require 'notifications nil t)
+
+(defvar-local max--pending-notifications nil)
+(defvar max--mutes (make-hash-table :test #'equal))
+(defvar max--recent-events (make-hash-table :test #'equal))
+(defvar max--watchers (make-hash-table :test #'equal)
+  "Active watch processes or reconnect timers, keyed by profile.")
+
+(defun max--notify (chat-title)
+  "Show a notification for a new message in CHAT-TITLE."
+  (let ((body (if chat-title (format "Новое сообщение · %s" chat-title)
+		"Новое сообщение")))
+    (unless (and (fboundp 'notifications-notify)
+		 (ignore-errors (notifications-notify :app-name "MAX"
+						      :title "MAX" :body (xml-escape-string body))))
+      (message "MAX: %s" body))))
+
+(defun max--watch-refresh (process)
+  "Refresh buffers affected by incoming events from PROCESS."
+  (let ((profile (process-get process 'profile))
+	(ids (process-get process 'changed-chats))
+	(all (process-get process 'refresh-all)))
+    (process-put process 'refresh-timer nil)
+    (process-put process 'changed-chats nil)
+    (process-put process 'refresh-all nil)
+    (max--refresh-live-buffers profile ids all)))
+
+(defun max--refresh-live-buffers (profile ids &optional all)
+  "Refresh the chat list and open chats with IDS for PROFILE.
+When ALL is non-nil, refresh every open conversation."
+  (dolist (buffer (max--live-buffers profile))
+    (with-current-buffer buffer
+      (when (or all (null max--chat-id) (member max--chat-id ids))
+	(if max--pending-request
+	    (setq max--refresh-queued t)
+	  (condition-case err
+	      (max-refresh)
+	    (error (message "MAX: %s" (error-message-string err)))))))))
+
+(defun max--watch-filter (process chunk)
+  "Decode complete JSON lines from PROCESS output CHUNK."
+  (let ((data (concat (process-get process 'fragment) chunk))
+	(start 0))
+    (while (string-match "\n" data start)
+      (let ((line (substring data start (match-beginning 0))))
+	(setq start (match-end 0))
+	(condition-case nil
+	    (max--watch-record process (json-parse-string line :null-object nil))
+	  (json-parse-error nil))))
+    (process-put process 'fragment (substring data start))))
+
+(defun max--watch-sentinel (process _event)
+  "Reconnect after the watch PROCESS exits unexpectedly."
+  (when (memq (process-status process) '(exit signal failed))
+    (let ((timer (process-get process 'refresh-timer))
+	  (profile (process-get process 'profile)))
+      (when timer (cancel-timer timer))
+      (when (eq process (gethash profile max--watchers))
+	(remhash profile max--watchers)
+	(when (max--live-buffers profile)
+	  (message "MAX: поток обновлений прервался, повтор через 15 секунд")
+	  (puthash profile (run-at-time 15 nil #'max--start-watch profile t)
+		   max--watchers))))))
+
+(defun max--start-watch (profile &optional reconnect)
+  "Start listening for PROFILE.  When RECONNECT is set, also refresh buffers."
+  (when reconnect (remhash profile max--watchers))
+  (when (and (not (gethash profile max--watchers)) (max--live-buffers profile))
+    (let ((program (executable-find max-cli-program)))
+      (when program
+	(let* ((stderr (make-pipe-process :name "max-watch-stderr"
+					  :filter #'ignore :noquery t))
+	       (process
+		(condition-case err
+		    (make-process
+		     :name "max-watch" :noquery t :coding 'utf-8-unix
+		     :connection-type 'pipe :stderr stderr
+		     :command (list program profile "watch" "--events"
+				    "--jsonl" "--no-input" "--no-record"
+				    "--max-output-bytes" "0")
+		     :filter #'max--watch-filter
+		     :sentinel (lambda (watch event)
+				 (when (memq (process-status watch) '(exit signal failed))
+				   (delete-process stderr))
+				 (max--watch-sentinel watch event)))
+		  (error
+		   (delete-process stderr)
+		   (signal (car err) (cdr err))))))
+	  (process-put process 'profile profile)
+	  (puthash profile process max--watchers)
+	  (when reconnect
+	    (process-put process 'refresh-all t)
+	    (max--watch-refresh process)))))))
+
+(defun max--release-watch ()
+  "Stop watching when the last live buffer for this profile goes away."
+  (when (and max--live-profile
+	     (not (delq (current-buffer) (max--live-buffers max--live-profile))))
+    (let ((watch (gethash max--live-profile max--watchers)))
+      (remhash max--live-profile max--watchers)
+      (remhash max--live-profile max--mutes)
+      (remhash max--live-profile max--recent-events)
+      (cond ((timerp watch) (cancel-timer watch))
+	    ((processp watch) (delete-process watch))))))
+
+(defun max--enable-watch ()
+  "Keep the shared watch process running while this buffer is live."
+  (add-hook 'kill-buffer-hook #'max--release-watch nil t)
+  (add-hook 'change-major-mode-hook #'max--release-watch nil t)
+  (max--start-watch max--live-profile))
+
+(defun max--set-mute (profile id muted &optional until)
+  "Remember a chat mute for PROFILE and ID, optionally expiring at UNTIL."
+  (let ((table (or (gethash profile max--mutes)
+		   (puthash profile (make-hash-table :test #'equal) max--mutes))))
+    (pcase muted
+      ('t (puthash id (or (max--time until) t) table))
+      (':false (remhash id table)))))
+
+(defun max--muted-p (profile id)
+  "Check the last known mute of ID for PROFILE."
+  (when-let* ((table (gethash profile max--mutes))
+	      (mute (gethash id table)))
+    (or (eq t mute) (time-less-p nil mute))))
+
+(defun max--duplicate-p (profile id mid)
+  "Remember the last 512 message keys across reconnects for PROFILE."
+  (when (and id mid)
+    (let ((ring (or (gethash profile max--recent-events)
+		    (puthash profile (make-ring 512) max--recent-events)))
+	  (key (cons id mid)))
+      (if (ring-member ring key) t
+	(ring-insert ring key) nil))))
+
+(defun max--flush-notifications (profile)
+  "Check messages received before PROFILE's initial mute settings arrived."
+  (dolist (entry (nreverse max--pending-notifications))
+    (when (and max-notify-new-messages (not (max--muted-p profile (car entry))))
+      (max--notify (cdr entry))))
+  (setq max--pending-notifications nil))
+
+(defun max--notify-incoming (profile id title)
+  "Notify about ID with TITLE when PROFILE's mute settings permit."
+  (let ((root (max--root-buffer profile)))
+    (if (and root (not (gethash profile max--mutes))
+	     (buffer-local-value 'max--pending-request root))
+	(with-current-buffer root (push (cons id title) max--pending-notifications))
+      (unless (max--muted-p profile id) (max--notify title)))))
+
+(defun max--watch-record (process record)
+  "Apply one JSONL RECORD from PROCESS and coalesce list refreshes."
+  (when (and (hash-table-p record) (equal (gethash "type" record) "item")
+	     (hash-table-p (gethash "data" record)))
+    (let* ((data (gethash "data" record))
+	   (profile (process-get process 'profile))
+	   (event (gethash "event" data))
+	   (item (gethash "message" data))
+	   (chat (gethash "chat" data))
+	   (id (or (gethash "chat_id" data)
+		   (and item (gethash "chat_id" item)) (max--id chat)))
+	   (new (equal event "message")))
+      (when id (setq id (format "%s" id)))
+      (unless (and new (max--duplicate-p profile id (max--id item)))
+	(when (and chat (gethash "muted" chat))
+	  (max--set-mute profile id (gethash "muted" chat) (gethash "muted_until" chat)))
+	(when (and id new item max-notify-new-messages
+		   (eq :false (gethash "sender_is_me" item)))
+	  (max--notify-incoming profile id (gethash "chat_title" item)))
+	(dolist (buffer (max--live-buffers profile))
+	  (with-current-buffer buffer
+	    (when (and max--event-function (or (null max--chat-id) (equal id max--chat-id)))
+	      (unless (condition-case err
+			  (funcall max--event-function id data)
+			(error (message "MAX: %s" (error-message-string err)) nil))
+		(when max--chat-id
+		  (process-put process 'changed-chats
+			       (cons id (process-get process 'changed-chats))))))))
+	(unless id (process-put process 'refresh-all t))
+	(unless (process-get process 'refresh-timer)
+	  (process-put process 'refresh-timer
+		       (run-at-time 1 nil #'max--watch-refresh process)))))))
+
+(provide 'max-notifications)
+;;; max-notifications.el ends here

@@ -1,0 +1,358 @@
+;;; max-chat.el --- Conversation history and message actions -*- lexical-binding: t; -*-
+
+;;; Code:
+
+(require 'max-notifications)
+(require 'max-media)
+
+(defvar max-chat-mode-map
+  (let ((map (make-sparse-keymap)))
+    (set-keymap-parent map special-mode-map)
+    (define-key map (kbd "g") #'max-refresh)
+    map)
+  "Keymap for a MAX conversation.")
+
+(define-derived-mode max-chat-mode special-mode "MAX Chat"
+  "Read a MAX conversation."
+  (add-hook 'post-command-hook #'max--at-end nil t))
+
+(defcustom max-group-messages t
+  "Show the sender once per consecutive group within five minutes."
+  :type 'boolean :group 'max)
+
+(defcustom max-color-senders t
+  "Choose distinct sender colors adapted to the frame background."
+  :type 'boolean :group 'max)
+
+(defcustom max-follow-tail t
+  "Keep point at the bottom on arrival if it was already there."
+  :type 'boolean :group 'max)
+
+(defvar-local max--new-count 0)
+(defvar-local max--older-loaded nil)
+(defvar-local max--history-start nil)
+(defvar-local max--context-id nil)
+
+(defun max--sender-face (item)
+  "Select a stable face for ITEM's author."
+  (cond ((max--mine-p item) 'max-self)
+	((not max-color-senders) 'max-sender)
+	(t (let ((colors (if (eq (frame-parameter nil 'background-mode) 'dark)
+			     ["#87cefa" "#dfa4fa" "#83d7bb" "#ffab91" "#edca85" "#91c5cd"]
+			   ["#235994" "#70408e" "#24655b" "#923d39" "#775611" "#386279"])))
+	     (list :inherit 'max-sender :foreground
+		   (aref colors (mod (sxhash-equal (or (gethash "sender_id" item)
+						       (max--sender item)))
+				     (length colors))))))))
+
+(defun max--same-group-p (previous item)
+  "Whether ITEM continues a burst of messages from PREVIOUS's author."
+  (and max-group-messages previous
+       (equal (gethash "sender_id" item) (gethash "sender_id" previous))
+       (equal (max--sender previous) (max--sender item))
+       (eq (max--mine-p previous) (max--mine-p item))
+       (when-let* ((a (max--time (gethash "timestamp" previous)))
+		   (b (max--time (gethash "timestamp" item))))
+	 (<= 0 (float-time (time-subtract b a)) 300))))
+
+(defun max--quote (item)
+  "Format a one-line attribution and preview for ITEM."
+  (format "%s: %s" (max--one-line (max--sender item) 30) (max--snippet item 90)))
+
+(defun max--reactions (reactions)
+  "Summarize REACTIONS and emphasize the current user's choice."
+  (when (hash-table-p reactions)
+    (mapconcat (lambda (entry)
+		 (let ((emoji (gethash "reaction" entry)))
+		   (propertize (format "%s %s" emoji (gethash "count" entry))
+			       'face (if (equal emoji (gethash "mine" reactions))
+					 '(bold max-reaction) 'max-reaction))))
+	       (gethash "counts" reactions) "  ")))
+
+(defun max--insert-message (item previous unread)
+  "Insert ITEM after PREVIOUS, with a divider when UNREAD starts here."
+  (let* ((stamp (gethash "timestamp" item))
+	 (date (max--format-time stamp "%d.%m.%Y"))
+	 (new-day (and (not (string-empty-p date))
+		       (not (equal date (and previous
+					     (max--format-time (gethash "timestamp" previous)
+							       "%d.%m.%Y"))))))
+	 (time (max--format-time stamp "%H:%M"))
+	 (forward (gethash "forwarded_from" item))
+	 (reply (gethash "reply_to" item))
+	 (name (max--sender item))
+	 (block (point))
+	 (reactions (max--reactions (gethash "reactions" item)))
+	 start)
+    (when new-day (insert (propertize (concat "── " date " ──\n") 'face 'max-date)))
+    (when unread (insert (propertize "── Непрочитанные ──\n" 'face 'max-unread)))
+    (setq start (point))
+    (unless (string-empty-p time) (insert (propertize time 'face 'max-time) " "))
+    (if (and (not new-day) (not unread) (max--same-group-p previous item))
+	(insert "    ")
+      (insert (max--avatar name (gethash "sender_id" item) max-sender-avatar-files)
+	      " " (propertize name 'face (max--sender-face item)) ": "))
+    (when (or reply (gethash "reply_to_id" item))
+      (insert (propertize (concat "↪ " (if reply (max--quote reply)
+					 (format "#%s" (gethash "reply_to_id" item))))
+			  'face 'max-quote) "\n      "))
+    (when forward
+      (insert (propertize (format "Переслано от %s" (max--sender forward))
+			  'face 'max-quote) "\n      "))
+    (if (and forward (string-blank-p (or (gethash "text" item) ""))
+	     (zerop (length (gethash "attachments" item))))
+	(insert (max--message-body forward))
+      (when forward (insert (propertize (max--snippet forward) 'face 'max-quote) "\n      "))
+      (insert (max--message-body item)))
+    (when (gethash "edited_at" item) (insert (propertize "  (изменено)" 'face 'max-time)))
+    (when (and reactions (not (string-empty-p reactions))) (insert "  " reactions))
+    (insert "\n")
+    (put-text-property block (point) 'max-block-id (max--id item))
+    (add-text-properties start (point) (list 'max-message-id (max--id item) 'max-item item))))
+
+(defun max--message-start (id)
+  "Find the start of message ID in this buffer."
+  (when id
+    (let ((pos (point-min)))
+      (while (and (< pos (point-max))
+		  (not (equal id (get-text-property pos 'max-message-id))))
+	(setq pos (next-single-property-change pos 'max-message-id nil (point-max))))
+      (when (< pos (point-max)) pos))))
+
+(defun max--anchor (pos)
+  "Return a stable message and offset for POS, with a position fallback."
+  (let* ((id (get-text-property pos 'max-message-id))
+	 (start (and id (previous-single-property-change (1+ pos) 'max-message-id))))
+    (list id (- pos (or start pos)) pos)))
+
+(defun max--resolve-anchor (anchor)
+  "Resolve ANCHOR after pagination or a history update."
+  (if-let* ((start (max--message-start (car anchor))))
+      (min (+ start (cadr anchor))
+	   (1- (next-single-property-change start 'max-message-id nil (point-max))))
+    (min (point-max) (nth 2 anchor))))
+
+(defun max--first-unread (items count)
+  "Find the earliest of COUNT unread incoming messages in ITEMS."
+  (when (> count 0)
+    (let ((incoming (seq-remove #'max--mine-p items)))
+      (car (last incoming count)))))
+
+(defun max--update-mode-line ()
+  "Update the pending message indicator."
+  (setq mode-line-process (when (> max--new-count 0)
+			    (format " [+%d ↓]" max--new-count)))
+  (force-mode-line-update))
+
+(defun max--at-end ()
+  "Clear the local counter on returning to the bottom."
+  (when (and (eobp) (> max--new-count 0))
+    (setq max--new-count 0)
+    (max--update-mode-line)))
+
+(defun max-chat-end ()
+  "Jump to the latest message and reset the local counter."
+  (interactive)
+  (goto-char (point-max))
+  (max--at-end))
+
+(defun max--block-start (item)
+  "Find the start of ITEM including its day and unread separators."
+  (let ((pos (max--message-start (max--id item))))
+    (if pos (previous-single-property-change (1+ pos) 'max-block-id nil (point-min))
+      (point-max))))
+
+(defun max--replace-blocks (items changed unread)
+  "Replace CHANGED and the adjacent block whose grouping may depend on it.
+ITEMS contains the new history and UNREAD its first unread message."
+  (let* ((idx (cl-position changed max--messages))
+	 (old (nthcdr idx max--messages))
+	 (new (nthcdr idx items))
+	 (after (nth 2 old))
+	 (previous (and (> idx 0) (nth (1- idx) items))))
+    (goto-char (max--block-start changed))
+    (delete-region (point) (max--block-start after))
+    (while (and new (not (eq (car new) after)))
+      (max--insert-message (car new) previous (eq unread (car new)))
+      (setq previous (pop new)))))
+
+(defun max--render-history (items &optional append-item changed)
+  "Render ITEMS, updating just APPEND-ITEM or the area around CHANGED if given."
+  (let* ((inhibit-read-only t)
+	 (jump max--jump-to-chat-end)
+	 (tail (and max-follow-tail (eobp)))
+	 (anchor (max--anchor (point)))
+	 (windows (mapcar (lambda (w)
+			    (list w (max--anchor (window-point w))
+				  (max--anchor (window-start w))
+				  (and max-follow-tail (= (window-point w) (point-max)))))
+			  (get-buffer-window-list nil nil t)))
+	 (unread (max--first-unread items max--unread-count))
+	 (previous (and append-item (car (last max--messages)))))
+    (atomic-change-group
+      (cond
+       (append-item
+	(goto-char (point-max))
+	(max--insert-message append-item previous (eq unread append-item)))
+       (changed (max--replace-blocks items changed unread))
+       (t
+	(erase-buffer)
+	(insert (propertize (or max--chat-title "MAX") 'face 'bold) "\n\n")
+	(dolist (item items)
+	  (max--insert-message item previous (eq unread item))
+	  (setq previous item)))))
+    (setq max--messages items max--jump-to-chat-end nil)
+    (if (or jump tail) (max-chat-end)
+      (goto-char (max--resolve-anchor anchor)))
+    (pcase-dolist (`(,window ,pos ,start ,follow) windows)
+      (if (or jump follow) (set-window-point window (point-max))
+	(set-window-point window (max--resolve-anchor pos))
+	(set-window-start window (max--resolve-anchor start) t)))
+    (max--load-next-sticker)))
+
+(defun max--merge (left right)
+  "Merge chronological pages LEFT and RIGHT, preferring newer copies on overlap."
+  (let ((seen (make-hash-table :test #'equal)) result)
+    (dolist (item (reverse (append left right)))
+      (unless (gethash (max--id item) seen)
+	(puthash (max--id item) t seen)
+	(push item result)))
+    result))
+
+(defun max--history-args (&optional before)
+  "Build a history request, optionally for messages strictly BEFORE an ID."
+  (append (list "messages" "list" "--limit" (number-to-string (max 1 max-chat-history-limit))
+		"--" max--chat-id)
+	  (when before (list (concat "id<" before)))))
+
+(defun max--refresh-messages ()
+  "Refresh recent history, retaining previously loaded older pages."
+  (max--cli-list
+   (max--history-args)
+   (lambda (items)
+     (let* ((first (car items))
+	    (cut (and first (gethash "timestamp" first)))
+	    (older (and max--older-loaded cut
+			(seq-take-while
+			 (lambda (item)
+			   (and (not (equal (max--id first) (max--id item)))
+				(not (string< cut (or (gethash "timestamp" item) "")))))
+			 max--messages))))
+       (max--render-history (max--merge older items))
+       (max--update-preview max--live-profile max--chat-id (car (last items)))))))
+
+(defun max-load-older ()
+  "Prepend one older page, preserving point and the visible message."
+  (interactive)
+  (max--require-live-chat)
+  (max--available)
+  (let ((before (max--id (car max--messages))))
+    (unless (and before (not (equal before max--history-start)))
+      (user-error "Более ранних сообщений нет"))
+    (max--cli-list
+     (max--history-args before)
+     (lambda (items)
+       (let ((combined (max--merge items max--messages)))
+	 (if (= (length combined) (length max--messages))
+	     (progn (setq max--history-start before)
+		    (message "MAX: начало истории"))
+	   (setq max--older-loaded t)
+	   (max--render-history combined)))))))
+
+(defun max--chat-event (_id data)
+  "Apply live DATA directly.  Return nil if a fresh history request is needed."
+  (let* ((event (gethash "event" data))
+	 (item (gethash "message" data))
+	 (mid (or (max--id item) (gethash "message_id" data)))
+	 (old (and mid (seq-find (lambda (m) (equal (max--id m) mid)) max--messages)))
+	 (last (car (last max--messages))))
+    (cond
+     ((member event '("read" "chat")) t)
+     ((and max--context-id (equal event "message")) t)
+     ((and max--pending-request (not max--messages)) nil)
+     ((equal event "message")
+      (cond (old t)
+	    ((or (not mid) (not item)
+		 (and last (string< (or (gethash "timestamp" item) "")
+				    (or (gethash "timestamp" last) "")))) nil)
+	    (t
+	     (unless (max--mine-p item)
+	       (cl-incf max--unread-count)
+	       (unless (and max-follow-tail (eobp))
+		 (cl-incf max--new-count)
+		 (max--update-mode-line)))
+	     (max--render-history (append max--messages (list item)) item)
+	     (not max--pending-request))))
+     ((not old) (member event '("edit" "reaction" "delete")))
+     ((equal event "delete")
+      (when (and (not (max--mine-p old))
+		 (memq old (last (seq-remove #'max--mine-p max--messages) max--unread-count)))
+	(cl-decf max--unread-count))
+      (max--render-history (remq old max--messages) nil old)
+      (when (and (eq last old) (not max--context-id))
+	(max--update-preview max--live-profile max--chat-id (car (last max--messages))))
+      (not max--pending-request))
+     ((member event '("edit" "reaction"))
+      (unless item
+	(setq item (copy-hash-table old))
+	(puthash "reactions" (gethash "reactions" data) item))
+      (max--render-history (cl-substitute item old max--messages) nil old)
+      (not max--pending-request)))))
+
+(defun max-copy-message ()
+  "Copy the text of the selected message without timestamps or decorations."
+  (interactive)
+  (let* ((item (max--item-at-point)) (text (gethash "text" item)))
+    (kill-new (if (and text (not (string-empty-p text))) text
+		(substring-no-properties (max--message-body (or (gethash "forwarded_from" item)
+								item)))))
+    (message "MAX: скопировано")))
+
+(defun max--message-action (args label)
+  "Run ARGS on a selected message, then refresh and report LABEL."
+  (max--require-live-chat)
+  (max--available)
+  (max--cli-request args
+		    (lambda (_)
+		      (max--refresh-live-buffers max--live-profile (list max--chat-id))
+		      (message "MAX: %s" label))))
+
+(defun max-add-reaction (emoji)
+  "Set EMOJI as your reaction to this message."
+  (interactive (list (completing-read "Реакция: " '("👍" "❤️" "🔥" "😂" "👏" "😢" "👎"))))
+  (when (string-blank-p emoji) (user-error "Выбери реакцию"))
+  (max--message-action (list "reactions" "add" "--" max--chat-id
+			     (max--message-id-at-point) emoji) "реакция добавлена"))
+
+(defun max-remove-reaction ()
+  "Remove your reaction from this message."
+  (interactive)
+  (max--message-action (list "reactions" "remove" "--" max--chat-id
+			     (max--message-id-at-point)) "реакция снята"))
+
+(defun max-delete-message (&optional everyone)
+  "Delete the selected message after confirmation, for EVERYONE with prefix."
+  (interactive "P")
+  (max--require-live-chat)
+  (max--available)
+  (let ((id (max--message-id-at-point)))
+    (when (yes-or-no-p (format "Удалить %s в «%s» сообщение «%s» [%s]? "
+			       (if everyone "У ВСЕХ" "у себя") max--chat-title
+			       (max--snippet (max--item-at-point) 50) id))
+      (max--cli-request
+       (append '("messages" "delete" "--allow-dangerous") (when everyone '("--for-everyone"))
+	       (list "--" max--chat-id id))
+       (lambda (_)
+	 (let ((data (make-hash-table :test #'equal)))
+	   (puthash "event" "delete" data)
+	   (puthash "message_id" id data)
+	   (max--chat-event max--chat-id data))
+	 (max--refresh-live-buffers max--live-profile (list max--chat-id)))))))
+
+(defun max-delete-for-everyone ()
+  "Confirm deletion of the selected message for everyone."
+  (interactive)
+  (max-delete-message t))
+
+(provide 'max-chat)
+;;; max-chat.el ends here
