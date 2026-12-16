@@ -12,6 +12,7 @@
 
 (require 'button)
 (require 'browse-url)
+(require 'cl-lib)
 (require 'goto-addr)
 (require 'json)
 (require 'notifications nil t)
@@ -41,6 +42,14 @@
   "Name shown next to your own messages in MAX chat buffers."
   :type 'string)
 
+(defcustom max-sender-avatar-files nil
+  "Local avatar image files keyed by MAX sender ID as a string."
+  :type '(alist :key-type string :value-type file))
+
+(defcustom max-chat-avatar-files nil
+  "Local avatar image files keyed by MAX chat ID as a string."
+  :type '(alist :key-type string :value-type file))
+
 (defcustom max-notify-new-messages t
   "Whether incoming messages produce a desktop or Emacs notification."
   :type 'boolean)
@@ -51,6 +60,7 @@
 (defvar-local max--live-profile nil)
 (defvar-local max--chat-id nil)
 (defvar-local max--chat-title nil)
+(defvar-local max--jump-to-chat-end nil)
 (defvar-local max--refresh-queued nil)
 (defvar-local max--refresh-function nil)
 (defvar-local max--pending-request nil)
@@ -276,9 +286,12 @@ When ALL is non-nil, refresh every open conversation."
 (defvar-local max--chat-entries nil)
 (defvar-local max--chat-filter "")
 
+(defconst max--chat-list-format
+  [("" 6 nil) ("Чат" 34 t) ("Непрочитанные" 15 nil) ("Уведомления" 12 nil)])
+
 (define-derived-mode max-chat-list-mode tabulated-list-mode "MAX Chats"
   "Browse MAX conversations."
-  (setq tabulated-list-format [("Чат" 34 t) ("Непрочитанные" 15 nil) ("Уведомления" 12 nil)]
+  (setq tabulated-list-format max--chat-list-format
         tabulated-list-padding 2)
   (tabulated-list-init-header))
 
@@ -846,8 +859,30 @@ Read WireCat's error from ERRORS if sending failed."
               (set-text-properties start end properties))
             (setq start end)))))))
 
-(defun max--render-chat (title messages &optional ids)
-  "Display TITLE and MESSAGES with optional message IDS in the chat buffer."
+(defun max--avatar (name id files)
+  "Return an avatar for NAME using the local image for ID from FILES if present."
+  (let* ((id (and id (format "%s" id)))
+	 (file (and (display-images-p) (cdr (assoc id files))))
+	 (image (when (and file (not (file-remote-p file)) (file-regular-p file))
+		  (ignore-errors
+		    (create-image (expand-file-name file) nil nil
+				  :max-width 24 :max-height 24 :ascent 'center))))
+	 (words (split-string name "[^[:alnum:]]+" t))
+	 (initials (if words
+		       (upcase (mapconcat (lambda (word) (substring word 0 1))
+					  (seq-take words 2) ""))
+		     "?"))
+	 (colors ["#355c91" "#715298" "#2f6d5f" "#874b45" "#65552d" "#456878"])
+	 (color (aref colors (mod (sxhash-equal (or id name)) (length colors))))
+	 (badge (propertize (format " %s " initials)
+			    'face (list :foreground "#ffffff" :background color)
+			    'help-echo (if id (format "%s [%s]" name id) name))))
+    (when image
+      (put-text-property 0 (length badge) 'display image badge))
+    badge))
+
+(defun max--render-chat (title messages &optional ids sender-ids)
+  "Display TITLE and MESSAGES with optional message IDS and SENDER-IDS."
   (let ((target (current-buffer))
         (initial (zerop (buffer-size))))
     (with-temp-buffer
@@ -855,7 +890,8 @@ Read WireCat's error from ERRORS if sending failed."
       (dolist (message messages)
 	(let ((start (point))
 	      (id (pop ids)))
-	  (insert (propertize (car message) 'face 'bold)
+	  (insert (max--avatar (car message) (pop sender-ids) max-sender-avatar-files) " "
+		  (propertize (car message) 'face 'bold)
 		  ": " (cdr message) "\n")
 	  (when id (put-text-property start (point) 'max-message-id (format "%s" id)))))
       (let ((source (current-buffer)))
@@ -864,22 +900,32 @@ Read WireCat's error from ERRORS if sending failed."
             (with-suppressed-warnings ((obsolete replace-buffer-contents))
               (replace-buffer-contents source 0.05))
             (max--copy-chat-properties source)
-            (when initial (goto-char (point-min)))))))
+	    (cond
+	     (max--jump-to-chat-end
+	      (setq max--jump-to-chat-end nil)
+	      (goto-char (point-max))
+	      (dolist (window (get-buffer-window-list target nil t))
+		(set-window-point window (point-max))))
+	     (initial (goto-char (point-min))))))))
     (max--load-next-sticker)))
 
 (defun max--print-chat-list ()
   "Display chat entries that match the current search."
+  (unless (equal tabulated-list-format max--chat-list-format)
+    (setq tabulated-list-format max--chat-list-format)
+    (tabulated-list-init-header))
   (let ((pattern (regexp-quote max--chat-filter))
 	(case-fold-search t))
     (setq tabulated-list-entries
-	  (seq-filter (lambda (entry)
-			(or (string-match-p pattern (car entry))
-			    (string-match-p pattern (aref (cadr entry) 0))))
-		      max--chat-entries))
+	  (cl-loop for (id columns) in max--chat-entries
+		   for title = (aref columns 0)
+		   when (or (string-match-p pattern id) (string-match-p pattern title))
+		   collect (list id (vconcat (list (max--avatar title id max-chat-avatar-files))
+					     columns))))
     (setq mode-line-process
 	  (unless (string-empty-p max--chat-filter)
 	    (format " [фильтр: %s]" (replace-regexp-in-string "%" "%%" max--chat-filter))))
-    (tabulated-list-print t t)
+    (tabulated-list-print t)
     (when (and max--chat-entries (null tabulated-list-entries))
       (message "MAX: нет подходящих чатов"))))
 
@@ -956,7 +1002,7 @@ Read WireCat's error from ERRORS if sending failed."
   "Run chat COMMAND at point and report SUCCESS.  Ask CONFIRM before deletion."
   (max--require-live-chat-list)
   (let* ((id (tabulated-list-get-id))
-	 (title (and id (aref (tabulated-list-get-entry) 0))))
+	 (title (and id (aref (cadr (assoc id max--chat-entries)) 0))))
     (unless id (user-error "Выбери чат в списке"))
     (when (or (not confirm)
 	      (yes-or-no-p (format "Удалить чат «%s» [%s] из твоего аккаунта MAX? " title id)))
@@ -992,7 +1038,7 @@ Read WireCat's error from ERRORS if sending failed."
   (max--manage-chat "unmute" "уведомления включены"))
 
 (defun max--refresh-messages (id title)
-  "Request the latest messages in conversation ID with TITLE."
+  "Request the latest messages in conversation ID with TITLE, oldest first."
   (max--cli-list
    (list "messages" "list" id "--limit" (number-to-string max-chat-history-limit))
    (lambda (items)
@@ -1003,15 +1049,16 @@ Read WireCat's error from ERRORS if sending failed."
                           max-self-display-name
                         (or (gethash "sender_name" item) "—"))
                       (max--message-body item)))
-	      (reverse items))
-      (mapcar (lambda (item) (gethash "id" item)) (reverse items))))))
+	      items)
+      (mapcar (lambda (item) (gethash "id" item)) items)
+      (mapcar (lambda (item) (gethash "sender_id" item)) items)))))
 
 (defun max-open-chat ()
   "Open the conversation at point."
   (interactive)
   (let* ((id (tabulated-list-get-id))
          (profile max--live-profile)
-         (title (and id (aref (tabulated-list-get-entry) 0))))
+	 (title (and id (aref (cadr (assoc id max--chat-entries)) 0))))
     (unless id
       (user-error "Выбери чат в списке"))
     (let ((buffer (get-buffer-create
@@ -1024,13 +1071,15 @@ Read WireCat's error from ERRORS if sending failed."
         (setq max--live-profile profile
               max--chat-id (and profile id)
               max--chat-title title
+	      max--jump-to-chat-end t
               max--refresh-function
               (if profile (lambda () (max--refresh-messages id title))
                 (lambda ()
                   (max--render-chat title (nthcdr 3 (assoc id max--demo-chats))))))
         (max-refresh)
         (when profile (max--enable-watch)))
-      (pop-to-buffer buffer))))
+      (pop-to-buffer buffer)
+      (goto-char (point-max)))))
 
 ;;;###autoload
 (defun max-live-chats ()
@@ -1038,8 +1087,7 @@ Read WireCat's error from ERRORS if sending failed."
   (interactive)
   (let ((buffer (get-buffer-create (format "*MAX %s*" max-cli-profile))))
     (with-current-buffer buffer
-      (unless (and (derived-mode-p 'max-chat-list-mode)
-		   (= (length tabulated-list-format) 3))
+      (unless (derived-mode-p 'max-chat-list-mode)
         (max-chat-list-mode))
       (setq max--live-profile max-cli-profile
             max--refresh-function #'max--refresh-chat-list)
