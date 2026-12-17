@@ -31,6 +31,8 @@
 (defvar-local max--previews nil)
 (defvar-local max--confirmed-counts nil
   "Confirmed unread limits while a list response can still be stale.")
+(defvar-local max--deleted-chats nil
+  "Latest confirmed deletion time per chat in this profile's list.")
 (defvar-local max--archive-requested nil)
 (defvar-local max--list-status nil
   "Loading or stale-data notice for the conversation list.")
@@ -44,6 +46,7 @@
   "Browse MAX conversations."
   (setq max--previews (make-hash-table :test #'equal)
 	max--confirmed-counts (make-hash-table :test #'equal)
+	max--deleted-chats (make-hash-table :test #'equal)
 	max--preview-function #'max--remember-preview
 	max--event-function #'max--list-event
 	tabulated-list-format max--chat-list-format
@@ -141,14 +144,20 @@
        (append (list "chats" command)
 	       (when confirm '("--allow-dangerous"))
 	       (list "--" id))
-       (lambda (_response)
+       (lambda (response)
 	 (pcase command
 	   ("mute" (max--set-mute max--live-profile id t))
 	   ("unmute" (max--set-mute max--live-profile id :false))
-	   ("mark-read" (max--sync-unread max--live-profile id 0)))
-	 (when confirm
-	   (setq max--chat-entries (assoc-delete-all id max--chat-entries))
-	   (max--print-chat-list))
+	   ("mark-read" (max--sync-unread max--live-profile id 0))
+	   ("delete"
+	    (let ((item (gethash "item" response)))
+	      (unless (and (hash-table-p item) (equal (gethash "chat_id" item) id))
+		(error "WireCat не подтвердил удаление выбранного чата")))
+	    (puthash id (current-time) max--deleted-chats)
+	    (remhash id max--previews)
+	    (remhash id max--confirmed-counts)
+	    (setq max--chat-entries (assoc-delete-all id max--chat-entries))
+	    (max--print-chat-list)))
 	 (setq max--refresh-queued t)
 	 (message "MAX: %s — %s" success title))))))
 
@@ -179,7 +188,7 @@
   (interactive)
   (let ((buffer (get-buffer-create (format "*MAX %s*" max-cli-profile))))
     (with-current-buffer buffer
-      (unless (and (derived-mode-p 'max-chat-list-mode) max--previews)
+      (unless (and (derived-mode-p 'max-chat-list-mode) max--previews max--deleted-chats)
 	(max-chat-list-mode))
       (setq max--live-profile max-cli-profile
 	    max--refresh-function #'max--refresh-chat-list)
@@ -327,6 +336,23 @@ Count only incoming messages after THROUGH, including live arrivals."
 	(if max--pending-request (setq max--refresh-queued t)
 	  (max-refresh))))))
 
+(defun max--chat-visible-p (chat)
+  "Hide CHAT after deletion until a newer list entry or message arrives."
+  (unless (equal (gethash "membership_state" chat) "left")
+    (let* ((id (max--id chat))
+	   (deleted (gethash id max--deleted-chats)))
+      (or (not deleted)
+	  (when-let* ((at (max--time (gethash "last_message_at" chat))))
+	    (time-less-p deleted at))
+	  (when-let* ((preview (gethash id max--previews))
+		      (at (max--time (gethash "timestamp" preview))))
+	    (time-less-p deleted at))))))
+
+(defun max--chat-rows (items &optional cached)
+  "Filter ITEMS consistently for CACHED, partial and full WireCat lists."
+  (cl-loop for chat in items when (max--chat-visible-p chat)
+	   collect (max--chat-row chat cached)))
+
 (defun max--chat-row (chat &optional cached)
   "Build a list row from CHAT.  CACHED rows must not change live read state."
   (let* ((id (max--id chat))
@@ -382,14 +408,34 @@ Count only incoming messages after THROUGH, including live arrivals."
        (max--print-chat-list)))))
 
 (defun max--start-chat-list ()
-  "Display locally recorded chats while waiting for a fresh list."
+  "Read confirmed deletions before displaying the first cached list."
   (setq max--list-status "Загрузка чатов…")
   (max--print-chat-list)
+  ;; MAX can merge local rows into even an online chats list.  The
+  ;; operation log survives restarts and contains no message bodies.
+  (max--cli-list
+   '("sends" "list" "--offline" "--all" "--json=at,profile,chat_id,outcome,kind,action"
+     "--" "outcome:sent")
+   #'max--load-cached-chats
+   (lambda (_detail partial) (max--load-cached-chats partial))))
+
+(defun max--load-cached-chats (operations)
+  "Use OPERATIONS from this profile to filter the archive, then refresh."
+  (dolist (op operations)
+    (when-let* (((equal (gethash "profile" op) max--live-profile))
+		((equal (gethash "outcome" op) "sent"))
+		((equal (gethash "kind" op) "chat"))
+		((equal (gethash "action" op) "delete"))
+		(id (gethash "chat_id" op))
+		(at (max--time (gethash "at" op))))
+      (let ((old (gethash id max--deleted-chats)))
+	(when (or (not old) (time-less-p old at))
+	  (puthash id at max--deleted-chats)))))
   (max--cli-list
    '("chats" "list" "--all" "--offline")
    (lambda (items)
      (when items
-       (setq max--chat-entries (mapcar (lambda (chat) (max--chat-row chat t)) items)
+       (setq max--chat-entries (max--chat-rows items t)
 	     max--list-status "Архив · обновление…")
        (max--print-chat-list))
      (max--refresh-chat-list))
@@ -399,9 +445,9 @@ Count only incoming messages after THROUGH, including live arrivals."
 (defun max--chat-list-failed (detail partial)
   "Show DETAIL and merge PARTIAL chats without losing previously loaded rows."
   (when partial
-    (let ((rows (mapcar #'max--chat-row partial))
+    (let ((rows (max--chat-rows partial))
 	  (received (make-hash-table :test #'equal)))
-      (dolist (row rows) (puthash (car row) t received))
+      (dolist (chat partial) (puthash (max--id chat) t received))
       (setq max--chat-entries
 	    (append rows (seq-remove (lambda (entry) (gethash (car entry) received))
 				     max--chat-entries)))))
@@ -417,7 +463,7 @@ Count only incoming messages after THROUGH, including live arrivals."
     (max--cli-list
      '("chats" "list" "--all")
      (lambda (items)
-       (setq max--chat-entries (mapcar #'max--chat-row items)
+       (setq max--chat-entries (max--chat-rows items)
 	     max--list-status nil)
        (max--flush-notifications max--live-profile)
        (max--print-chat-list)
