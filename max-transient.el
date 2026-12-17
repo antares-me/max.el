@@ -12,6 +12,7 @@
 			   ("RET" "Открыть чат" max-open-chat)
 			   ("/" "Фильтр чатов" max-search-chats)
 			   ("g" "Обновить список" max-refresh)
+			   ("A" "Внешний вид" max-customize-appearance)
 			   ("q" "Выйти из MAX" max-quit)]
 			  ["Фильтры"
 			   ("u" "Непрочитанные" max-show-unread)
@@ -52,6 +53,7 @@
 			   ("b" "Ранее" max-load-older :if-non-nil max--live-profile)
 			   ("M->" "В конец" max-latest-messages)
 			   ("g" "Обновить" max-refresh)
+			   ("A" "Внешний вид" max-customize-appearance)
 			   ("q" "Закрыть" quit-window)]])
 
 (defun max--compose-delivery-p ()

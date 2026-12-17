@@ -34,21 +34,45 @@ to be visible in the selected chat.  Nil means manual marking only."
 		 (const :tag "Когда виден конец чата" on-visible)
 		 (const :tag "Только вручную" nil)))
 
+(defcustom max-notify-new-messages t
+  "Whether incoming messages produce a desktop or Emacs notification."
+  :type 'boolean)
+
+(defgroup max-appearance nil
+  "Appearance of MAX conversations and the chat list."
+  :group 'max)
+
+(declare-function max-refresh-appearance "max-root" (&optional mode))
+
+(defun max--set-appearance (symbol value)
+  "Apply VALUE for SYMBOL to existing MAX views after customization."
+  (set-default symbol value)
+  (when (fboundp 'max-refresh-appearance)
+    (max-refresh-appearance
+     (pcase symbol
+       ('max-avatar-size nil)
+       ((or 'max-chat-avatar-files 'max-chat-list-columns 'max-chat-list-hidden-columns
+	    'max-chat-list-time-format 'max-chat-list-date-format) 'max-chat-list-mode)
+       (_ 'max-chat-mode)))))
+
 (defcustom max-self-display-name "Вы"
   "Name shown next to your own messages in MAX chat buffers."
+  :group 'max-appearance :set #'max--set-appearance
   :type 'string)
 
 (defcustom max-sender-avatar-files nil
   "Local avatar image files keyed by MAX sender ID as a string."
+  :group 'max-appearance :set #'max--set-appearance
   :type '(alist :key-type string :value-type file))
 
 (defcustom max-chat-avatar-files nil
   "Local avatar image files keyed by MAX chat ID as a string."
+  :group 'max-appearance :set #'max--set-appearance
   :type '(alist :key-type string :value-type file))
 
-(defcustom max-notify-new-messages t
-  "Whether incoming messages produce a desktop or Emacs notification."
-  :type 'boolean)
+(defcustom max-avatar-size 24
+  "Maximum width and height in pixels of local avatar images."
+  :type 'natnum :group 'max-appearance :set #'max--set-appearance)
 
 (defvar-local max--live-profile nil)
 (defvar-local max--result-profile nil
@@ -87,7 +111,8 @@ to be visible in the selected chat.  Nil means manual marking only."
 	 (image (when (and file (not (file-remote-p file)) (file-regular-p file))
 		  (ignore-errors
 		    (create-image (expand-file-name file) nil nil
-				  :max-width 24 :max-height 24 :ascent 'center))))
+				  :max-width (max 1 max-avatar-size)
+				  :max-height (max 1 max-avatar-size) :ascent 'center))))
 	 (words (split-string name "[^[:alnum:]]+" t))
 	 (initials (if words
 		       (upcase (mapconcat (lambda (word) (substring word 0 1))
@@ -103,19 +128,19 @@ to be visible in the selected chat.  Nil means manual marking only."
     badge))
 
 (defface max-sender '((t :inherit font-lock-function-name-face :weight bold))
-  "Message author." :group 'max)
+  "Message author." :group 'max-appearance)
 (defface max-self '((t :inherit success :weight bold))
-  "Your name in the chat." :group 'max)
+  "Your name in the chat." :group 'max-appearance)
 (defface max-time '((t :inherit shadow))
-  "Message timestamps and annotations." :group 'max)
+  "Message timestamps and annotations." :group 'max-appearance)
 (defface max-date '((t :inherit font-lock-keyword-face :weight bold))
-  "Day separators." :group 'max)
+  "Day separators." :group 'max-appearance)
 (defface max-quote '((t :inherit font-lock-doc-face))
-  "Quoted message snippets." :group 'max)
+  "Quoted message snippets." :group 'max-appearance)
 (defface max-unread '((t :inherit warning :weight bold))
-  "Unread conversations and separators." :group 'max)
+  "Unread conversations and separators." :group 'max-appearance)
 (defface max-reaction '((t :inherit font-lock-constant-face))
-  "Reactions under messages." :group 'max)
+  "Reactions under messages." :group 'max-appearance)
 
 (defvar-local max--chat-entries nil)
 (defvar-local max--event-function nil)

@@ -31,9 +31,81 @@
     map)
   "Keymap for the MAX chat list.")
 
-(defconst max--chat-list-format
-  [("" 5 nil) ("Чат" 24 t) ("Новые" 6 nil) ("Тип" 10 t) ("Время" 10 nil)
-   ("Уведомления" 13 nil) ("Последнее сообщение" 0 nil)])
+(defconst max--column-names
+  '((avatar . "") (title . "Чат") (unread . "Новые") (type . "Тип")
+    (time . "Время") (notifications . "Уведомления") (preview . "Последнее сообщение")))
+
+(defconst max--column-choices
+  (cl-loop for (key . name) in max--column-names
+	   collect (list 'const :tag (if (eq key 'avatar) "Аватар" name) key))
+  "Column choices shared by the layout and visibility widgets.")
+
+(defcustom max-chat-list-columns
+  '((avatar . 5) (title . 24) (unread . 6) (type . 10) (time . 10)
+    (notifications . 13) (preview . 100))
+  "Columns in display order, each paired with its width in characters.
+The last column uses the remaining space, with previews limited to
+the specified width.  Use `max-chat-list-hidden-columns' to hide
+columns without changing this layout."
+  :type `(repeat (cons (choice ,@max--column-choices) (natnum :tag "Ширина")))
+  :group 'max-appearance :set #'max--set-appearance)
+
+(defcustom max-chat-list-hidden-columns nil
+  "Отметь колонки, которые нужно скрыть в списке чатов.
+Сними отметку, чтобы вернуть колонку на прежнее место с прежней шириной.
+Если скрыты все колонки, останется название чата."
+  :type `(set ,@max--column-choices)
+  :group 'max-appearance :set #'max--set-appearance)
+
+(defcustom max-chat-list-time-format "%H:%M"
+  "Format for today's activity in the chat list, as in `format-time-string'."
+  :type 'string :group 'max-appearance :set #'max--set-appearance)
+
+(defcustom max-chat-list-date-format "%d.%m.%Y"
+  "Format for other days in the chat list, as in `format-time-string'."
+  :type 'string :group 'max-appearance :set #'max--set-appearance)
+
+(defface max-list-title '((t nil))
+  "Chat names in the list." :group 'max-appearance)
+(defface max-list-unread-title '((t :inherit max-unread))
+  "Names of chats with unread messages." :group 'max-appearance)
+(defface max-list-count '((t nil))
+  "Empty or unknown unread counts." :group 'max-appearance)
+(defface max-list-unread-count '((t :inherit max-unread))
+  "Positive unread counts." :group 'max-appearance)
+(defface max-list-type '((t nil))
+  "Conversation types in the list." :group 'max-appearance)
+(defface max-list-time '((t nil))
+  "Last activity times in the list." :group 'max-appearance)
+(defface max-list-notifications '((t nil))
+  "Notification settings in the list." :group 'max-appearance)
+(defface max-list-preview '((t nil))
+  "Last message previews in the list." :group 'max-appearance)
+
+(defvar-local max--visible-columns nil)
+
+(defun max--configure-columns ()
+  "Keep the table header and row layout in sync with the visible columns."
+  (let (columns)
+    (pcase-dolist (`(,key . ,width) max-chat-list-columns)
+      (when (and (assq key max--column-names) (not (assq key columns))
+		 (integerp width) (> width 0))
+	(push (cons key width) columns)))
+    (setq columns (nreverse columns))
+    (unless (assq 'title columns) (push '(title . 24) columns))
+    (setq columns (or (seq-remove (lambda (column)
+				    (memq (car column) max-chat-list-hidden-columns))
+				  columns)
+		      (list (assq 'title columns))))
+    (unless (equal columns max--visible-columns)
+      (setq max--visible-columns columns
+	    tabulated-list-format
+	    (vconcat (cl-loop for (key . width) in columns
+			      collect (list (alist-get key max--column-names) width
+					    (and (memq key '(title type)) t)))))
+      (unless (assoc (car tabulated-list-sort-key) (append tabulated-list-format nil))
+	(setq tabulated-list-sort-key nil))
+      (tabulated-list-init-header))))
 
 (defvar-local max--partner-bots nil
   "Partner IDs mapped to t for bots or :false for known non-bots.")
@@ -63,9 +135,25 @@
 	max--deleted-chats (make-hash-table :test #'equal)
 	max--preview-function #'max--remember-preview
 	max--event-function #'max--list-event
-	tabulated-list-format max--chat-list-format
 	tabulated-list-padding 2)
-  (tabulated-list-init-header))
+  (max--configure-columns))
+
+;;;###autoload (autoload 'max-customize-appearance "max" "Customize MAX appearance." t)
+(defun max-customize-appearance ()
+  "Customize MAX chat and list appearance."
+  (interactive)
+  (customize-group 'max-appearance))
+
+(defun max-refresh-appearance (&optional mode)
+  "Redraw open chats and lists from cached data, optionally only for MODE."
+  (interactive)
+  (dolist (buffer (buffer-list))
+    (with-current-buffer buffer
+      (when (or (null mode) (derived-mode-p mode))
+	(cond ((derived-mode-p 'max-chat-list-mode) (max--print-chat-list))
+	      ((and (derived-mode-p 'max-chat-mode) (> (buffer-size) 0))
+	       (setq max--before-command nil)
+	       (max--render-history max--messages)))))))
 
 (defun max--session-buffers (profile)
   "Return user-facing MAX buffers owned by PROFILE, or demo buffers for nil."
@@ -235,8 +323,9 @@
 
 (defun max--chat-time (stamp)
   "Format last activity STAMP for a compact conversation row."
-  (max--format-time stamp (if (equal (max--format-time stamp "%F") (format-time-string "%F"))
-			      "%H:%M" "%d.%m.%Y")))
+  (max--one-line
+   (max--format-time stamp (if (equal (max--format-time stamp "%F") (format-time-string "%F"))
+			       max-chat-list-time-format max-chat-list-date-format))))
 
 (defun max--chat-type (cols)
   "Return the display type of a conversation described by COLS."
@@ -250,8 +339,36 @@
 	 "Бот" "Контакт"))
     (_ "—")))
 
+(defun max--list-preview (id stamp width)
+  "Return a preview for ID up to WIDTH columns if at least as recent as STAMP."
+  (let ((latest (gethash id max--previews)))
+    (cond ((and latest (not (string< (or (gethash "timestamp" latest) "") (or stamp ""))))
+	   (max--snippet latest width))
+	  ((not max--live-profile)
+	   (max--one-line (cdr (car (last (assoc id max--demo-chats)))) width))
+	  (t ""))))
+
+(defun max--list-row (id cols unread)
+  "Render only the visible fields of chat ID from COLS and its UNREAD state."
+  (let ((title (aref cols 0)))
+    (vconcat
+     (cl-loop for (key . width) in max--visible-columns
+	      collect
+	      (pcase key
+		('avatar (max--avatar title id max-chat-avatar-files))
+		('title (propertize title 'face
+				    (if unread 'max-list-unread-title 'max-list-title)))
+		('unread (propertize (aref cols 1) 'face
+				     (if unread 'max-list-unread-count 'max-list-count)))
+		('type (propertize (max--chat-type cols) 'face 'max-list-type))
+		('time (propertize (max--chat-time (aref cols 3)) 'face 'max-list-time))
+		('notifications (propertize (aref cols 2) 'face 'max-list-notifications))
+		('preview (propertize (max--list-preview id (aref cols 3) width)
+				      'face 'max-list-preview)))))))
+
 (defun max--print-chat-list ()
   "Apply category and literal search together, retaining the selected chat."
+  (max--configure-columns)
   (let ((pattern (regexp-quote max--chat-filter))
 	(case-fold-search t))
     (setq tabulated-list-entries
@@ -259,26 +376,11 @@
 		   for title = (aref cols 0)
 		   for unread = (> (string-to-number (aref cols 1)) 0)
 		   for kind = (aref cols 4)
-		   for latest = (gethash id max--previews)
-		   for stamp = (aref cols 3)
 		   when (and (or (string-match-p pattern id) (string-match-p pattern title))
 			     (pcase max--chat-category
 			       ('unread unread) ('groups (equal kind "group"))
 			       ('personal (member kind '("dialog" "bot"))) (_ t)))
-		   collect
-		   (list id (vector (max--avatar title id max-chat-avatar-files)
-				    (if unread (propertize title 'face 'max-unread) title)
-				    (if unread (propertize (aref cols 1) 'face 'max-unread)
-				      (aref cols 1))
-				    (max--chat-type cols)
-				    (max--chat-time stamp) (aref cols 2)
-				    (cond ((and latest
-						(not (string< (or (gethash "timestamp" latest) "")
-							      (or stamp ""))))
-					   (max--snippet latest 100))
-					  ((not max--live-profile)
-					   (cdr (car (last (assoc id max--demo-chats)))))
-					  (t ""))))))
+		   collect (list id (max--list-row id cols unread))))
     (setq mode-line-process
 	  (format " [%s%s · %d%s]" (pcase max--chat-category
 				     ('unread "непрочитанные") ('groups "группы")

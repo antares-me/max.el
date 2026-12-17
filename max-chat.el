@@ -22,11 +22,31 @@
 
 (defcustom max-group-messages t
   "Show the sender once per consecutive group within five minutes."
-  :type 'boolean :group 'max)
+  :type 'boolean :group 'max-appearance :set #'max--set-appearance)
 
 (defcustom max-color-senders t
-  "Choose distinct sender colors adapted to the frame background."
-  :type 'boolean :group 'max)
+  "Choose distinct sender colors, overriding the foreground of `max-sender'."
+  :type 'boolean :group 'max-appearance :set #'max--set-appearance)
+
+(defcustom max-show-sender-avatars t
+  "Show avatars next to sender names in conversations."
+  :type 'boolean :group 'max-appearance :set #'max--set-appearance)
+
+(defcustom max-message-layout 'inline
+  "Where to put the sender name relative to the message body."
+  :type '(choice (const :tag "В одной строке с текстом" inline)
+		 (const :tag "Над текстом" stacked))
+  :group 'max-appearance :set #'max--set-appearance)
+
+(defcustom max-message-time-format "%H:%M"
+  "Message time format for `format-time-string', or nil to hide times."
+  :type '(choice (const :tag "Скрыть время" nil) string)
+  :group 'max-appearance :set #'max--set-appearance)
+
+(defcustom max-message-date-format "%d.%m.%Y"
+  "Day separator format for `format-time-string', or nil to hide dates."
+  :type '(choice (const :tag "Скрыть дату" nil) string)
+  :group 'max-appearance :set #'max--set-appearance)
 
 (defcustom max-follow-tail t
   "Keep point at the bottom on arrival if it was already there."
@@ -38,8 +58,14 @@
 (defvar-local max--chat-kind nil)
 (defvar-local max--partner-id nil)
 
+(defface max-chat-title '((t :inherit bold))
+  "Conversation heading." :group 'max-appearance)
+(defface max-message '((t nil))
+  "Incoming message text." :group 'max-appearance)
+(defface max-own-message '((t nil))
+  "Outgoing message text." :group 'max-appearance)
 (defface max-read '((t :inherit success :weight bold))
-  "Confirmed read receipts." :group 'max)
+  "Confirmed read receipts." :group 'max-appearance)
 
 (defun max--reader-ids (item)
   "Return other users known to have read outgoing ITEM in this chat."
@@ -155,39 +181,50 @@
 (defun max--insert-message (item previous unread)
   "Insert ITEM after PREVIOUS, with a divider when UNREAD starts here."
   (let* ((stamp (gethash "timestamp" item))
-	 (date (max--format-time stamp "%d.%m.%Y"))
-	 (new-day (and (not (string-empty-p date))
-		       (not (equal date (and previous
-					     (max--format-time (gethash "timestamp" previous)
-							       "%d.%m.%Y"))))))
-	 (time (max--format-time stamp "%H:%M"))
+	 (day (max--format-time stamp "%F"))
+	 (new-day (and (not (string-empty-p day))
+		       (not (and previous
+				 (equal day (max--format-time (gethash "timestamp" previous) "%F"))))))
+	 (time (if max-message-time-format (max--format-time stamp max-message-time-format) ""))
+	 (grouped (and (not new-day) (not unread) (max--same-group-p previous item)))
+	 (stacked (and (not grouped) (eq max-message-layout 'stacked)))
+	 (continuation (if (or stacked (string-empty-p time)) "\n"
+			 (concat "\n" (make-string (1+ (string-width time)) ?\s))))
 	 (forward (gethash "forwarded_from" item))
 	 (reply (gethash "reply_to" item))
 	 (name (max--sender item))
 	 (block (point))
 	 (reactions (max--reactions (gethash "reactions" item)))
 	 start)
-    (when new-day (insert (propertize (concat "── " date " ──\n") 'face 'max-date)))
+    (when (and new-day max-message-date-format)
+      (insert (propertize (concat "── " (max--format-time stamp max-message-date-format)
+				  " ──\n") 'face 'max-date)))
     (when unread
       (insert (propertize "── Новые ──\n" 'face 'max-unread 'max-unread-divider t)))
     (setq start (point))
     (unless (string-empty-p time) (insert (propertize time 'face 'max-time) " "))
-    (if (and (not new-day) (not unread) (max--same-group-p previous item))
-	(insert "    ")
-      (insert (max--avatar name (gethash "sender_id" item) max-sender-avatar-files)
-	      " " (propertize name 'face (max--sender-face item)) ": "))
+    (if grouped
+	(when (and max-show-sender-avatars (eq max-message-layout 'inline)) (insert "    "))
+      (when max-show-sender-avatars
+	(insert (max--avatar name (gethash "sender_id" item) max-sender-avatar-files) " "))
+      (insert (propertize name 'face (max--sender-face item)) (if stacked "\n" ": ")))
     (when (or reply (gethash "reply_to_id" item))
       (insert (propertize (concat "↪ " (if reply (max--quote reply)
 					 (format "#%s" (gethash "reply_to_id" item))))
-			  'face 'max-quote) "\n      "))
+			  'face 'max-quote) continuation))
     (when forward
       (insert (propertize (format "Переслано от %s" (max--sender forward))
-			  'face 'max-quote) "\n      "))
-    (if (and forward (string-blank-p (or (gethash "text" item) ""))
-	     (zerop (length (gethash "attachments" item))))
-	(insert (max--message-body forward))
-      (when forward (insert (propertize (max--snippet forward) 'face 'max-quote) "\n      "))
-      (insert (max--message-body item)))
+			  'face 'max-quote) continuation))
+    (let ((body (if (and forward (string-blank-p (or (gethash "text" item) ""))
+			 (zerop (length (gethash "attachments" item))))
+		    forward item)))
+      (when (and forward (eq body item))
+	(insert (propertize (max--snippet forward) 'face 'max-quote) continuation))
+      (let ((begin (point)))
+	(insert (max--message-body body))
+	;; Keep button and link faces ahead of the message face.
+	(add-face-text-property begin (point)
+				(if (max--mine-p item) 'max-own-message 'max-message) t)))
     (when (gethash "edited_at" item) (insert (propertize "  (изменено)" 'face 'max-time)))
     (when (and reactions (not (string-empty-p reactions))) (insert "  " reactions))
     (when-let* ((receipt (max--receipt item))) (insert "  " receipt))
@@ -209,14 +246,15 @@
   "Return a stable message and offset for POS, with a position fallback."
   (let* ((id (get-text-property pos 'max-message-id))
 	 (start (and id (previous-single-property-change (1+ pos) 'max-message-id))))
-    (list id (- pos (or start pos)) pos)))
+    (list id (- pos (or start pos)) pos (get-text-property pos 'max-unread-divider))))
 
 (defun max--resolve-anchor (anchor)
   "Resolve ANCHOR after pagination or a history update."
-  (if-let* ((start (max--message-start (car anchor))))
-      (min (+ start (cadr anchor))
-	   (1- (next-single-property-change start 'max-message-id nil (point-max))))
-    (min (point-max) (nth 2 anchor))))
+  (or (and (nth 3 anchor) (max--divider-position))
+      (when-let* ((start (max--message-start (car anchor))))
+	(min (+ start (cadr anchor))
+	     (1- (next-single-property-change start 'max-message-id nil (point-max)))))
+      (min (point-max) (nth 2 anchor))))
 
 (defun max--first-unread (items count)
   "Find the earliest of COUNT unread incoming messages in ITEMS."
@@ -282,7 +320,7 @@ ITEMS contains the new history and UNREAD its first unread message."
        (changed (max--replace-blocks items changed unread))
        (t
 	(erase-buffer)
-	(insert (propertize (or max--chat-title "MAX") 'face 'bold) "\n\n")
+	(insert (propertize (or max--chat-title "MAX") 'face 'max-chat-title) "\n\n")
 	(dolist (item items)
 	  (max--insert-message item previous (eq unread item))
 	  (setq previous item)))))
