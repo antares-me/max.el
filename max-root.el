@@ -6,10 +6,18 @@
 (require 'max-compose)
 (require 'tabulated-list)
 
+(declare-function sqlite-open "sqlite.c" (&optional file readonly))
+(declare-function sqlite-select "sqlite.c" (db query &optional values return-type))
+(declare-function sqlite-close "sqlite.c" (db))
+
 (defconst max--demo-chats
   '(("project" "Проект MAX" 1
      ("Аня" . "Начнём со списка диалогов.")
      ("Саша" . "И добавим отдельный буфер для каждого чата."))
+    ("anna" "Аня" 0
+     ("Аня" . "До встречи!"))
+    ("reminder" "Напоминания" 0
+     ("Напоминания" . "Пора проверить новые сообщения."))
     ("notes" "Заметки" 0
      ("Вы" . "Проверить навигацию между чатами.")))
   "Local sample conversations.")
@@ -24,8 +32,13 @@
   "Keymap for the MAX chat list.")
 
 (defconst max--chat-list-format
-  [("" 5 nil) ("Чат" 26 t) ("Новые" 7 nil) ("Время" 11 nil)
+  [("" 5 nil) ("Чат" 24 t) ("Новые" 6 nil) ("Тип" 10 t) ("Время" 10 nil)
    ("Уведомления" 13 nil) ("Последнее сообщение" 0 nil)])
+
+(defvar-local max--partner-bots nil
+  "Partner IDs mapped to t for bots or :false for known non-bots.")
+(defvar-local max--store-path nil
+  "Local WireCat archive path, or a symbol while pending or unavailable.")
 
 (defvar-local max--chat-category 'all)
 (defvar-local max--previews nil)
@@ -45,6 +58,7 @@
 (define-derived-mode max-chat-list-mode tabulated-list-mode "MAX Chats"
   "Browse MAX conversations."
   (setq max--previews (make-hash-table :test #'equal)
+	max--partner-bots (make-hash-table :test #'equal)
 	max--confirmed-counts (make-hash-table :test #'equal)
 	max--deleted-chats (make-hash-table :test #'equal)
 	max--preview-function #'max--remember-preview
@@ -188,7 +202,8 @@
   (interactive)
   (let ((buffer (get-buffer-create (format "*MAX %s*" max-cli-profile))))
     (with-current-buffer buffer
-      (unless (and (derived-mode-p 'max-chat-list-mode) max--previews max--deleted-chats)
+      (unless (and (derived-mode-p 'max-chat-list-mode) max--previews max--deleted-chats
+		   max--partner-bots)
 	(max-chat-list-mode))
       (setq max--live-profile max-cli-profile
 	    max--refresh-function #'max--refresh-chat-list)
@@ -211,7 +226,9 @@
 		      (list (car chat)
 			    (vector (nth 1 chat)
 				    (number-to-string (nth 2 chat)) "—" nil
-				    (if (equal (car chat) "project") "group" "dialog"))))
+				    (pcase (car chat)
+				      ("project" "group") ("reminder" "bot")
+				      ("notes" "saved") (_ "dialog")))))
 		    max--demo-chats))
       (max--print-chat-list))
     (pop-to-buffer buffer)))
@@ -220,6 +237,18 @@
   "Format last activity STAMP for a compact conversation row."
   (max--format-time stamp (if (equal (max--format-time stamp "%F") (format-time-string "%F"))
 			      "%H:%M" "%d.%m.%Y")))
+
+(defun max--chat-type (cols)
+  "Return the display type of a conversation described by COLS."
+  (pcase (aref cols 4)
+    ("group" "Группа")
+    ("channel" "Канал")
+    ("saved" "Избранное")
+    ("bot" "Бот")
+    ("dialog"
+     (if (and (> (length cols) 5) (eq t (gethash (aref cols 5) max--partner-bots)))
+	 "Бот" "Контакт"))
+    (_ "—")))
 
 (defun max--print-chat-list ()
   "Apply category and literal search together, retaining the selected chat."
@@ -235,13 +264,14 @@
 		   when (and (or (string-match-p pattern id) (string-match-p pattern title))
 			     (pcase max--chat-category
 			       ('unread unread) ('groups (equal kind "group"))
-			       ('personal (equal kind "dialog")) (_ t)))
+			       ('personal (member kind '("dialog" "bot"))) (_ t)))
 		   collect
 		   (list id (vector (max--avatar title id max-chat-avatar-files)
 				    (if unread (propertize title 'face 'max-unread) title)
 				    (if unread (propertize (aref cols 1) 'face 'max-unread)
 				      (aref cols 1))
-				    (max--chat-time (aref cols 3)) (aref cols 2)
+				    (max--chat-type cols)
+				    (max--chat-time stamp) (aref cols 2)
 				    (cond ((and latest
 						(not (string< (or (gethash "timestamp" latest) "")
 							      (or stamp ""))))
@@ -251,8 +281,8 @@
 					  (t ""))))))
     (setq mode-line-process
 	  (format " [%s%s · %d%s]" (pcase max--chat-category
-				   ('unread "непрочитанные") ('groups "группы")
-				   ('personal "личные") (_ "все"))
+				     ('unread "непрочитанные") ('groups "группы")
+				     ('personal "личные") (_ "все"))
 		  (if (string-empty-p max--chat-filter) ""
 		    (concat " / " (replace-regexp-in-string "%" "%%" max--chat-filter)))
 		  (length tabulated-list-entries)
@@ -348,10 +378,63 @@ Count only incoming messages after THROUGH, including live arrivals."
 		      (at (max--time (gethash "timestamp" preview))))
 	    (time-less-p deleted at))))))
 
+(defun max--read-bot-flags (ids)
+  "Look up dialog partner IDS in WireCat's local archive, read-only."
+  ;; WireCat 0.129 stores the bot bit but omits it from both list commands.
+  ;; An older schema or a locked archive must not prevent chat display.
+  (when (and (stringp max--store-path) (file-name-absolute-p max--store-path)
+	     (not (file-remote-p max--store-path)) (file-regular-p max--store-path))
+    (condition-case nil
+	(let ((db (sqlite-open max--store-path t)))
+	  (unwind-protect
+	      (dolist (batch (seq-partition ids 500))
+		(let ((sql (concat "SELECT external_id, bot FROM identities "
+				   "WHERE provider = 'max' AND external_id IN ("
+				   (mapconcat (lambda (_) "?") batch ",") ")")))
+		  (dolist (row (sqlite-select db sql batch))
+		    (puthash (car row) (if (equal (cadr row) 1) t :false) max--partner-bots))))
+	    (sqlite-close db)))
+      (error nil))))
+
+(defun max--request-store-path ()
+  "Ask WireCat for this profile's archive path once, outside the list request."
+  (let ((root (current-buffer))
+	(profile max--live-profile)
+	(index max--partner-bots)
+	(worker (generate-new-buffer " *max-store-info*")))
+    (setq max--store-path 'pending)
+    (with-current-buffer worker
+      (setq max--live-profile profile)
+      (condition-case nil
+	  (max--cli-request
+	   '("store" "info" "--offline" "--json=path")
+	   (lambda (response)
+	     (when (buffer-live-p root)
+	       (with-current-buffer root
+		 (when (eq index max--partner-bots)
+		   (setq max--store-path (or (gethash "path" (gethash "item" response))
+					     'unavailable))
+		   (max--update-bot-flags max--chat-entries)
+		   (max--print-chat-list)))))
+	   (lambda () (kill-buffer worker)) #'ignore)
+	(error (kill-buffer worker))))))
+
+(defun max--update-bot-flags (rows)
+  "Resolve bot markers by partner ID, independently of dialog titles."
+  (when (and (fboundp 'sqlite-available-p) (sqlite-available-p))
+    (let ((ids (cl-loop for (_ cols) in rows
+			for id = (and (> (length cols) 5) (aref cols 5))
+			when (and id (not (gethash id max--partner-bots))) collect id)))
+      (when ids
+	(cond ((null max--store-path) (max--request-store-path))
+	      ((stringp max--store-path) (max--read-bot-flags ids)))))))
+
 (defun max--chat-rows (items &optional cached)
   "Filter ITEMS consistently for CACHED, partial and full WireCat lists."
-  (cl-loop for chat in items when (max--chat-visible-p chat)
-	   collect (max--chat-row chat cached)))
+  (let ((rows (cl-loop for chat in items when (max--chat-visible-p chat)
+		       collect (max--chat-row chat cached))))
+    (max--update-bot-flags rows)
+    rows))
 
 (defun max--chat-row (chat &optional cached)
   "Build a list row from CHAT.  CACHED rows must not change live read state."
@@ -569,6 +652,12 @@ Count only incoming messages after THROUGH, including live arrivals."
     (max--cli-item
      (list "contacts" "show" "--hide-phone" "--" id)
      (lambda (item)
+       (when-let* ((flags (gethash "flags" item))
+		   (bot (gethash "bot" flags))
+		   (root (max--root-buffer profile)))
+	 (with-current-buffer root
+	   (puthash id bot max--partner-bots)
+	   (max--print-chat-list)))
        (max--show-details (format "контакт %s" id) (max--contact-text item))))))
 
 (defun max--lookup-partner (profile chat)
