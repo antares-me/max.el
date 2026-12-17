@@ -34,6 +34,10 @@
 
 (define-derived-mode max-compose-mode text-mode "MAX Compose"
   "Write a text message for a MAX conversation."
+  ;; A user's text-mode-hook can enable Auto Fill after the mode body.
+  :after-hook (progn
+		(auto-fill-mode -1)
+		(visual-line-mode 1))
   (setq-local buffer-offer-save nil))
 
 (defun max--compose-header ()

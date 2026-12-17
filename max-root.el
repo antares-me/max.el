@@ -27,6 +27,8 @@
 
 (defvar-local max--chat-category 'all)
 (defvar-local max--previews nil)
+(defvar-local max--confirmed-counts nil
+  "Confirmed unread limits while a list response can still be stale.")
 (defvar-local max--archive-requested nil)
 (defvar-local max--result-profile nil)
 
@@ -38,6 +40,7 @@
 (define-derived-mode max-chat-list-mode tabulated-list-mode "MAX Chats"
   "Browse MAX conversations."
   (setq max--previews (make-hash-table :test #'equal)
+	max--confirmed-counts (make-hash-table :test #'equal)
 	max--preview-function #'max--remember-preview
 	max--event-function #'max--list-event
 	tabulated-list-format max--chat-list-format
@@ -237,7 +240,9 @@
   (let ((old (gethash id max--previews))
 	(item (gethash "message" data)))
     (pcase (gethash "event" data)
-      ("message" (max--remember-preview id item t))
+      ("message"
+       (remhash id max--confirmed-counts)
+       (max--remember-preview id item t))
       ("edit" (when (equal (max--id old) (max--id item)) (max--remember-preview id item t)))
       ("delete" (when (equal (max--id old) (gethash "message_id" data))
 		  (remhash id max--previews)))))
@@ -248,15 +253,49 @@
   (when-let* ((buffer (get-buffer (format "*MAX %s: %s*" profile id))))
     (with-current-buffer buffer
       (when (and (numberp count) (/= count max--unread-count))
-	(setq max--unread-count count)
-	(when max--messages (max--render-history max--messages))))))
+	(let ((divider (get-text-property (point) 'max-unread-divider)))
+	  (setq max--unread-count count max--new-count (min count max--new-count))
+	  (max--update-mode-line)
+	  (when (and max--messages (not max--opening))
+	    (max--render-history max--messages)
+	    (when (and divider (eq max-auto-mark-as-read 'on-cursor))
+	      (unless (max--show-divider) (max-chat-end)))))))))
+
+(defun max--confirm-read (profile id through)
+  "Apply a confirmed read THROUGH a message in PROFILE's chat ID.
+Count only incoming messages after THROUGH, including live arrivals."
+  (let* ((chat (get-buffer (format "*MAX %s: %s*" profile id)))
+	 (root (max--root-buffer profile))
+	 (count
+	  (when chat
+	    (with-current-buffer chat
+	      (when-let* ((tail (cl-member through max--messages :key #'max--id :test #'equal)))
+		(min max--unread-count
+		     (seq-count (lambda (m) (not (max--mine-p m))) (cdr tail))))))))
+    (when count (max--sync-unread profile id count))
+    (when root
+      (with-current-buffer root
+	(when-let* ((row (cadr (assoc id max--chat-entries)))
+		    (remaining count))
+	  (aset row 1 (number-to-string remaining))
+	  (puthash id (cons (aref row 3) count) max--confirmed-counts)
+	  (max--print-chat-list))
+	(if max--pending-request (setq max--refresh-queued t)
+	  (max-refresh))))))
 
 (defun max--chat-row (chat)
   "Build a list row and synchronize chat metadata from CHAT."
   (let* ((id (max--id chat))
 	 (title (or (gethash "title" chat) id))
 	 (unread (gethash "unread_count" chat))
-	 (muted (gethash "muted" chat)))
+	 (muted (gethash "muted" chat))
+	 (confirmed (gethash id max--confirmed-counts)))
+    (when confirmed
+      ;; An older chats list request may complete after the read write.
+      (if (and (car confirmed) (equal (car confirmed) (gethash "last_message_at" chat))
+	       (numberp unread) (> unread (cdr confirmed)))
+	  (setq unread (cdr confirmed))
+	(remhash id max--confirmed-counts)))
     (max--set-mute max--live-profile id muted (gethash "muted_until" chat))
     (max--sync-unread max--live-profile id unread)
     (when (hash-table-p (gethash "last_message" chat))
@@ -323,20 +362,19 @@
   "Open chat ID with TITLE and UNREAD count for PROFILE and optional PARTNER."
   (let ((buffer (get-buffer-create (if profile (format "*MAX %s: %s*" profile id)
 				     (format "*MAX: %s*" id)))))
+    (pop-to-buffer buffer)
     (with-current-buffer buffer
       (unless (derived-mode-p 'max-chat-mode) (max-chat-mode))
       (setq max--live-profile profile max--chat-id (and profile id)
-	    max--chat-title title max--jump-to-chat-end t
+	    max--chat-title title max--opening (and profile t)
 	    max--unread-count (or unread max--unread-count)
 	    max--event-function #'max--chat-event
 	    max--refresh-function (if profile #'max--refresh-messages
 				    (lambda () (max--render-history (max--demo-history id)))))
-      (cond (partner (setq max--chat-kind "dialog" max--partner-id partner))
-	    (profile (max--set-chat-identity profile id)))
+      (when profile (max--set-chat-identity profile id))
+      (when partner (setq max--chat-kind "dialog" max--partner-id partner))
       (if max--pending-request (setq max--refresh-queued t) (max-refresh))
-      (when profile (max--enable-watch)))
-    (pop-to-buffer buffer)
-    (max-chat-end)))
+      (if profile (max--enable-watch) (max-chat-end)))))
 
 (defun max-open-chat ()
   "Open the conversation at point."
@@ -356,6 +394,8 @@
   "Remember the kind and partner of chat ID from PROFILE's list."
   (when-let* ((root (max--root-buffer profile))
 	      (row (cadr (assoc id (buffer-local-value 'max--chat-entries root)))))
+    (when (and max--opening (string-match-p (rx string-start (+ digit) string-end) (aref row 1)))
+      (setq max--unread-count (string-to-number (aref row 1))))
     (setq max--chat-kind (aref row 4)
 	  max--partner-id (and (> (length row) 5) (aref row 5)))))
 

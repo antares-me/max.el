@@ -23,6 +23,17 @@
   "Number of recent messages to load in each chat buffer."
   :type 'natnum)
 
+(defcustom max-auto-mark-as-read 'on-cursor
+  "When to send read receipts to MAX, visible to other participants.
+With `on-cursor', open at the first unread message and mark through
+the message selected by the user.  With `on-open', mark the loaded
+history on opening.  With `on-visible', wait for the newest message
+to be visible in the selected chat.  Nil means manual marking only."
+  :type '(choice (const :tag "По курсору, открывать с первого нового" on-cursor)
+		 (const :tag "При открытии чата" on-open)
+		 (const :tag "Когда виден конец чата" on-visible)
+		 (const :tag "Только вручную" nil)))
+
 (defcustom max-self-display-name "Вы"
   "Name shown next to your own messages in MAX chat buffers."
   :type 'string)
@@ -42,7 +53,8 @@
 (defvar-local max--live-profile nil)
 (defvar-local max--chat-id nil)
 (defvar-local max--chat-title nil)
-(defvar-local max--jump-to-chat-end nil)
+(defvar-local max--opening nil)
+(defvar-local max--context-id nil)
 (defvar-local max--refresh-queued nil)
 (defvar-local max--refresh-function nil)
 (defvar-local max--pending-request nil)

@@ -4,6 +4,7 @@
 
 (require 'max-notifications)
 (require 'max-media)
+(require 'max-read)
 
 (defvar max-chat-mode-map
   (let ((map (make-sparse-keymap)))
@@ -14,6 +15,9 @@
 
 (define-derived-mode max-chat-mode special-mode "MAX Chat"
   "Read a MAX conversation."
+  (add-hook 'pre-command-hook #'max--before-move nil t)
+  (add-hook 'post-command-hook #'max--after-move nil t)
+  (add-hook 'window-scroll-functions #'max--schedule-visible nil t)
   (add-hook 'post-command-hook #'max--at-end nil t))
 
 (defcustom max-group-messages t
@@ -31,7 +35,6 @@
 (defvar-local max--new-count 0)
 (defvar-local max--older-loaded nil)
 (defvar-local max--history-start nil)
-(defvar-local max--context-id nil)
 (defvar-local max--chat-kind nil)
 (defvar-local max--partner-id nil)
 
@@ -165,7 +168,8 @@
 	 (reactions (max--reactions (gethash "reactions" item)))
 	 start)
     (when new-day (insert (propertize (concat "── " date " ──\n") 'face 'max-date)))
-    (when unread (insert (propertize "── Непрочитанные ──\n" 'face 'max-unread)))
+    (when unread
+      (insert (propertize "── Новые ──\n" 'face 'max-unread 'max-unread-divider t)))
     (setq start (point))
     (unless (string-empty-p time) (insert (propertize time 'face 'max-time) " "))
     (if (and (not new-day) (not unread) (max--same-group-p previous item))
@@ -261,7 +265,6 @@ ITEMS contains the new history and UNREAD its first unread message."
 (defun max--render-history (items &optional append-item changed)
   "Render ITEMS, updating just APPEND-ITEM or the area around CHANGED if given."
   (let* ((inhibit-read-only t)
-	 (jump max--jump-to-chat-end)
 	 (tail (and max-follow-tail (eobp)))
 	 (anchor (max--anchor (point)))
 	 (windows (mapcar (lambda (w)
@@ -283,14 +286,15 @@ ITEMS contains the new history and UNREAD its first unread message."
 	(dolist (item items)
 	  (max--insert-message item previous (eq unread item))
 	  (setq previous item)))))
-    (setq max--messages items max--jump-to-chat-end nil)
-    (if (or jump tail) (max-chat-end)
+    (setq max--messages items)
+    (if tail (max-chat-end)
       (goto-char (max--resolve-anchor anchor)))
     (pcase-dolist (`(,window ,pos ,start ,follow) windows)
-      (if (or jump follow) (set-window-point window (point-max))
+      (if follow (set-window-point window (point-max))
 	(set-window-point window (max--resolve-anchor pos))
 	(set-window-start window (max--resolve-anchor start) t)))
-    (max--load-next-sticker)))
+    (max--load-next-sticker)
+    (max--schedule-visible)))
 
 (defun max--merge (left right)
   "Merge chronological pages LEFT and RIGHT, preferring newer copies on overlap."
@@ -307,6 +311,31 @@ ITEMS contains the new history and UNREAD its first unread message."
 		"--" max--chat-id)
 	  (when before (list (concat "id<" before)))))
 
+(defun max--display-page (items)
+  "Fill the unread range before positioning a newly opened conversation."
+  (let ((first (max--id (car items))))
+    (if (and max--opening (eq max-auto-mark-as-read 'on-cursor)
+	     first (not (equal first max--history-start))
+	     (< (seq-count (lambda (item) (not (max--mine-p item))) items)
+		max--unread-count))
+	(max--cli-list
+	 (max--history-args first)
+	 (lambda (older)
+	   (let ((combined (max--merge older items)))
+	     (if (equal first (max--id (car combined)))
+		 (setq max--history-start first)
+	       (setq max--older-loaded t))
+	     (max--display-page combined))))
+      (max--render-history items)
+      (when max--opening
+	(setq max--opening nil max--before-command nil)
+	(unless (and (eq max-auto-mark-as-read 'on-cursor) (max--show-divider))
+	  (max-chat-end))
+	(when (and (eq max-auto-mark-as-read 'on-open) (max--active-chat-p))
+	  (max--queue-read (car (last items))))
+	(max--schedule-visible))
+      (max--update-preview max--live-profile max--chat-id (car (last items))))))
+
 (defun max--refresh-messages ()
   "Refresh recent history, retaining previously loaded older pages."
   (max--cli-list
@@ -320,8 +349,7 @@ ITEMS contains the new history and UNREAD its first unread message."
 			   (and (not (equal (max--id first) (max--id item)))
 				(not (string< cut (or (gethash "timestamp" item) "")))))
 			 max--messages))))
-       (max--render-history (max--merge older items))
-       (max--update-preview max--live-profile max--chat-id (car (last items)))))))
+       (max--display-page (max--merge older items))))))
 
 (defun max-load-older ()
   "Prepend one older page, preserving point and the visible message."
@@ -352,7 +380,7 @@ ITEMS contains the new history and UNREAD its first unread message."
      ((equal event "read") (max--refresh-receipts) t)
      ((equal event "chat") t)
      ((and max--context-id (equal event "message")) t)
-     ((and max--pending-request (not max--messages)) nil)
+     ((or max--opening (and max--pending-request (not max--messages))) nil)
      ((equal event "message")
       (cond (old t)
 	    ((or (not mid) (not item)

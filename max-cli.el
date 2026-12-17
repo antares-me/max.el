@@ -33,8 +33,9 @@
     (kill-buffer output)
     (kill-buffer errors)))
 
-(defun max--cli-request (arguments callback)
-  "Run WireCat with ARGUMENTS and pass the JSON response to CALLBACK."
+(defun max--cli-request (arguments callback &optional cleanup)
+  "Run WireCat with ARGUMENTS and pass the JSON response to CALLBACK.
+Call CLEANUP after the process finishes, including on failure."
   (unless max--pending-request
     (let ((program (or (executable-find max-cli-program)
 		       (user-error "WireCat MAX CLI не найден: %s" max-cli-program)))
@@ -51,7 +52,9 @@
 		 :sentinel
 		 (lambda (process _event)
 		   (when (memq (process-status process) '(exit signal failed))
-		     (max--cli-response process target output errors callback)))))
+		     (unwind-protect
+			 (max--cli-response process target output errors callback)
+		       (when cleanup (funcall cleanup)))))))
 	(error
 	 (kill-buffer output)
 	 (kill-buffer errors)
