@@ -258,15 +258,21 @@
 		   (message "MAX: сохранено %d · %s" (length files)
 			    (file-name-directory (gethash "path" (car files)))))))
 
+(define-derived-mode max-details-mode special-mode "MAX Details"
+  "View MAX contact, message or attachment details.")
+
 (defun max--show-details (title text)
   "Show TEXT read-only in a MAX buffer with TITLE."
-  (let ((buffer (get-buffer-create (format "*MAX %s*" title))))
+  (let* ((profile (or max--live-profile max--result-profile))
+	 (buffer (get-buffer-create (if profile (format "*MAX %s: %s*" profile title)
+				      (format "*MAX: %s*" title)))))
     (with-current-buffer buffer
       (let ((inhibit-read-only t))
 	(erase-buffer)
 	(insert text)
 	(goto-char (point-min))
-	(special-mode)))
+	(max-details-mode)
+	(setq max--result-profile profile)))
     (pop-to-buffer buffer)))
 
 (defun max--poll-text (poll)

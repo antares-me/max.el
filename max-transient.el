@@ -12,7 +12,7 @@
 			   ("RET" "Открыть чат" max-open-chat)
 			   ("/" "Фильтр чатов" max-search-chats)
 			   ("g" "Обновить список" max-refresh)
-			   ("q" "Закрыть окно" quit-window)]
+			   ("q" "Выйти из MAX" max-quit)]
 			  ["Фильтры"
 			   ("u" "Непрочитанные" max-show-unread)
 			   ("G" "Группы" max-show-groups)

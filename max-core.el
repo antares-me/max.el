@@ -51,6 +51,8 @@ to be visible in the selected chat.  Nil means manual marking only."
   :type 'boolean)
 
 (defvar-local max--live-profile nil)
+(defvar-local max--result-profile nil
+  "Profile owning this search result, contact list or detail view.")
 (defvar-local max--chat-id nil)
 (defvar-local max--chat-title nil)
 (defvar-local max--opening nil)

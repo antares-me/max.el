@@ -3,6 +3,7 @@
 ;;; Code:
 
 (require 'max-chat)
+(require 'max-compose)
 (require 'tabulated-list)
 
 (defconst max--demo-chats
@@ -17,6 +18,7 @@
   (let ((map (make-sparse-keymap)))
     (set-keymap-parent map tabulated-list-mode-map)
     (define-key map (kbd "g") #'max-refresh)
+    (define-key map (kbd "q") #'max-quit)
     (define-key map (kbd "RET") #'max-open-chat)
     map)
   "Keymap for the MAX chat list.")
@@ -30,7 +32,6 @@
 (defvar-local max--confirmed-counts nil
   "Confirmed unread limits while a list response can still be stale.")
 (defvar-local max--archive-requested nil)
-(defvar-local max--result-profile nil)
 
 (defcustom max-archive-preview-limit 500
   "Number of recent local search hits to sample once for previews, zero to skip."
@@ -46,6 +47,37 @@
 	tabulated-list-format max--chat-list-format
 	tabulated-list-padding 2)
   (tabulated-list-init-header))
+
+(defun max--session-buffers (profile)
+  "Return user-facing MAX buffers owned by PROFILE, or demo buffers for nil."
+  (seq-filter
+   (lambda (buffer)
+     (with-current-buffer buffer
+       (cond ((derived-mode-p 'max-chat-list-mode 'max-chat-mode)
+	      (equal profile max--live-profile))
+	     ((derived-mode-p 'max-search-mode 'max-contacts-mode 'max-details-mode)
+	      (equal profile max--result-profile))
+	     ((derived-mode-p 'max-compose-mode)
+	      (equal profile max--compose-profile)))))
+   (buffer-list)))
+
+(defun max-quit ()
+  "Confirm closing the chat list and every MAX view for its profile."
+  (interactive)
+  (unless (derived-mode-p 'max-chat-list-mode)
+    (user-error "Открой список чатов MAX"))
+  (let* ((root (current-buffer))
+	 (profile max--live-profile)
+	 (drafts (seq-some (lambda (buffer)
+			     (with-current-buffer buffer (derived-mode-p 'max-compose-mode)))
+			   (max--session-buffers profile))))
+    (when (y-or-n-p (format "%sЗакрыть MAX (%s) и все его буферы? "
+			    (if drafts "Несохранённые черновики будут потеряны. " "")
+			    (or profile "демо")))
+      ;; Requests can finish and open more views while the prompt is active.
+      (dolist (buffer (delq root (max--session-buffers profile)))
+	(when (buffer-live-p buffer) (quit-windows-on buffer t)))
+      (when (buffer-live-p root) (quit-windows-on root t)))))
 
 (defun max-search-chats (query)
   "Filter chats by the literal text QUERY in their titles or IDs."
@@ -138,7 +170,8 @@
   (interactive)
   (max--manage-chat "unmute" "уведомления включены"))
 
-;;;###autoload
+;; Enter through max.el so deferred startup also loads the keymaps and menus.
+;;;###autoload (autoload 'max-live-chats "max" "Open personal MAX conversations." t)
 (defun max-live-chats ()
   "Open conversations from the configured WireCat profile."
   (interactive)
@@ -152,7 +185,7 @@
       (max--enable-watch))
     (pop-to-buffer buffer)))
 
-;;;###autoload
+;;;###autoload (autoload 'max-chats "max" "Open the local MAX demo." t)
 (defun max-chats ()
   "Open the MAX chat list with local demonstration data."
   (interactive)
@@ -445,7 +478,7 @@ Count only incoming messages after THROUGH, including live arrivals."
     (max--cli-item
      (list "contacts" "show" "--hide-phone" "--" id)
      (lambda (item)
-       (max--show-details (format "контакт %s/%s" profile id) (max--contact-text item))))))
+       (max--show-details (format "контакт %s" id) (max--contact-text item))))))
 
 (defun max--lookup-partner (profile chat)
   "Ask WireCat for CHAT's partner when PROFILE's list lacks the contact ID."

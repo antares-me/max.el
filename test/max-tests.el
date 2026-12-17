@@ -1,7 +1,45 @@
 ;;; max-tests.el --- Offline MAX regressions -*- lexical-binding: t; -*-
 
 (require 'ert)
+(require 'package)
 (require 'max)
+
+(ert-deftest max-test-deferred-startup ()
+  ;; Loading this test suite already required max.  Start a fresh Emacs
+  ;; with only the generated autoloads, as a package manager would.
+  (let* ((dir (make-temp-file "max-autoloads-" t))
+	 (source (file-name-directory (locate-library "max")))
+	 (check
+	  '(progn
+	     (dolist (cmd '(max-chats max-live-chats))
+	       (unless (equal (nth 1 (symbol-function cmd)) "max")
+		 (error "Wrong autoload for %s" cmd)))
+	     (max-chats)
+	     (unless (eq (key-binding (kbd "?")) 'max-chat-list-menu)
+	       (error "Missing chat list menu"))
+	     (max-open-chat)
+	     (unless (and (eq (key-binding (kbd "m")) 'max-compose-message)
+			  (eq (key-binding (kbd "r")) 'max-reply-message)
+			  (eq (key-binding (kbd "?")) 'max-chat-menu))
+	       (error "Missing chat bindings"))
+	     (setq max--live-profile "offline" max--chat-id "-92"
+		   max-auto-mark-as-read nil)
+	     (execute-kbd-macro (kbd "? m"))
+	     (unless (derived-mode-p 'max-compose-mode)
+	       (error "Chat menu did not open a draft")))))
+    (unwind-protect
+	(progn
+	  (dolist (file (directory-files source t "\\`max\\(?:-.*\\)?\\.el\\'"))
+	    (copy-file file (expand-file-name (file-name-nondirectory file) dir)))
+	  (package-generate-autoloads "max" (file-name-as-directory dir))
+	  (with-temp-buffer
+	    (unless (equal 0 (call-process
+			      (expand-file-name invocation-name invocation-directory) nil t nil
+			      "-Q" "--batch" "--eval"
+			      (prin1-to-string `(setq load-path ',(cons dir load-path)))
+			      "-l" "max-autoloads" "--eval" (prin1-to-string check)))
+	      (ert-fail (buffer-string)))))
+      (delete-directory dir t))))
 
 (defun max-test--message (id &optional text mine)
   (let ((item (make-hash-table :test #'equal)))
@@ -436,6 +474,62 @@
       (max--print-chat-list)
       (should (eq (key-binding (kbd "i")) 'max-contact-info))
       (should (equal '("list-test" "7") (max-contact-info))))))
+
+(ert-deftest max-test-quit-confirmation-and-profile-isolation ()
+  (save-window-excursion
+    (let* ((max-cli-profile "test-quit")
+	   (max--watchers (make-hash-table :test #'equal))
+	   (watch (run-at-time 600 nil #'ignore))
+	   (other (generate-new-buffer " *other MAX profile*"))
+	   (unrelated (generate-new-buffer "*MAX test-quit: unrelated*"))
+	   root chat draft contacts card results context prompt)
+      (unwind-protect
+	  (cl-letf (((symbol-function 'max--start-watch) #'ignore)
+		    ((symbol-function 'max--cli-list) (lambda (_args cb) (funcall cb nil)))
+		    ((symbol-function 'y-or-n-p) (lambda (question) (setq prompt question) nil)))
+	    (puthash max-cli-profile watch max--watchers)
+	    (with-current-buffer other
+	      (max-chat-mode)
+	      (setq max--live-profile "test-keep"))
+	    (max-live-chats)
+	    (setq root (current-buffer))
+	    (max--open-conversation max-cli-profile "-92" "Чат" 0)
+	    (setq chat (current-buffer))
+	    (should (eq (key-binding (kbd "q")) 'quit-window))
+	    (max-compose-message)
+	    (setq draft (current-buffer))
+	    (insert "Текст черновика")
+	    (switch-to-buffer root)
+	    (max-search-contacts "Аня")
+	    (setq contacts (current-buffer))
+	    (max--show-details "контакт 7" "Аня")
+	    (setq card (current-buffer))
+	    (switch-to-buffer root)
+	    (max-search-all-messages "текст")
+	    (setq results (current-buffer)
+		  tabulated-list-entries '((("-92" . "3") ["Дата" "Чат" "Аня" "Текст"])))
+	    (tabulated-list-print)
+	    (goto-char (point-min))
+	    (max-open-search-hit)
+	    (setq context (current-buffer))
+	    (switch-to-buffer root)
+	    (should (eq (key-binding (kbd "q")) 'max-quit))
+	    (execute-kbd-macro (kbd "q"))
+	    (should (string-match-p "черновики" prompt))
+	    (should (eq root (current-buffer)))
+	    (should (equal "Текст черновика" (with-current-buffer draft (buffer-string))))
+	    (should (gethash max-cli-profile max--watchers))
+	    (let ((owned (list root chat draft contacts card results context)))
+	      (should (seq-every-p #'buffer-live-p owned))
+	      (cl-letf (((symbol-function 'y-or-n-p) (lambda (_) t)))
+		(execute-kbd-macro (kbd "q")))
+	      (should-not (seq-some #'buffer-live-p owned)))
+	    (should-not (gethash max-cli-profile max--watchers))
+	    (should (buffer-live-p other))
+	    (should (buffer-live-p unrelated)))
+	(cancel-timer watch)
+	(dolist (buffer (list root chat draft contacts card results context other unrelated))
+	  (when (buffer-live-p buffer) (kill-buffer buffer)))))))
 
 (defmacro max-test--reading (&rest body)
   "Select an isolated live chat without connecting to a real account."
