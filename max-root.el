@@ -32,6 +32,8 @@
 (defvar-local max--confirmed-counts nil
   "Confirmed unread limits while a list response can still be stale.")
 (defvar-local max--archive-requested nil)
+(defvar-local max--list-status nil
+  "Loading or stale-data notice for the conversation list.")
 
 (defcustom max-archive-preview-limit 500
   "Number of recent local search hits to sample once for previews, zero to skip."
@@ -181,7 +183,9 @@
 	(max-chat-list-mode))
       (setq max--live-profile max-cli-profile
 	    max--refresh-function #'max--refresh-chat-list)
-      (max-refresh)
+      (cond (max--pending-request (setq max--refresh-queued t))
+	    (max--chat-entries (max-refresh))
+	    (t (max--start-chat-list)))
       (max--enable-watch))
     (pop-to-buffer buffer)))
 
@@ -237,14 +241,21 @@
 					   (cdr (car (last (assoc id max--demo-chats)))))
 					  (t ""))))))
     (setq mode-line-process
-	  (format " [%s%s · %d]" (pcase max--chat-category
+	  (format " [%s%s · %d%s]" (pcase max--chat-category
 				   ('unread "непрочитанные") ('groups "группы")
 				   ('personal "личные") (_ "все"))
 		  (if (string-empty-p max--chat-filter) ""
 		    (concat " / " (replace-regexp-in-string "%" "%%" max--chat-filter)))
-		  (length tabulated-list-entries)))
+		  (length tabulated-list-entries)
+		  (if max--list-status
+		      (concat " · " (replace-regexp-in-string "%" "%%" max--list-status)) "")))
     (tabulated-list-print t)
-    (when (and tabulated-list-entries (null (tabulated-list-get-id))) (goto-char (point-min)))))
+    (unless tabulated-list-entries
+      (let ((inhibit-read-only t))
+	(insert (cond (max--chat-entries "Нет чатов по фильтру. Нажми a, чтобы показать все.")
+		      (max--list-status max--list-status)
+		      (t "Список чатов пуст. Нажми g, чтобы обновить.")) "\n")))
+    (unless (tabulated-list-get-id) (goto-char (point-min)))))
 
 (defun max--filter-category (category)
   "Display CATEGORY in the chat list."
@@ -316,26 +327,27 @@ Count only incoming messages after THROUGH, including live arrivals."
 	(if max--pending-request (setq max--refresh-queued t)
 	  (max-refresh))))))
 
-(defun max--chat-row (chat)
-  "Build a list row and synchronize chat metadata from CHAT."
+(defun max--chat-row (chat &optional cached)
+  "Build a list row from CHAT.  CACHED rows must not change live read state."
   (let* ((id (max--id chat))
 	 (title (or (gethash "title" chat) id))
 	 (unread (gethash "unread_count" chat))
 	 (muted (gethash "muted" chat))
-	 (confirmed (gethash id max--confirmed-counts)))
+	 (confirmed (and (not cached) (gethash id max--confirmed-counts))))
     (when confirmed
       ;; An older chats list request may complete after the read write.
       (if (and (car confirmed) (equal (car confirmed) (gethash "last_message_at" chat))
 	       (numberp unread) (> unread (cdr confirmed)))
 	  (setq unread (cdr confirmed))
 	(remhash id max--confirmed-counts)))
-    (max--set-mute max--live-profile id muted (gethash "muted_until" chat))
-    (max--sync-unread max--live-profile id unread)
+    (unless cached
+      (max--set-mute max--live-profile id muted (gethash "muted_until" chat))
+      (max--sync-unread max--live-profile id unread))
     (when (hash-table-p (gethash "last_message" chat))
       (max--remember-preview id (gethash "last_message" chat) t))
     (list id (vector (max--one-line title 150)
 		     (if (numberp unread) (number-to-string unread) "—")
-		     (cond ((max--muted-p max--live-profile id) "Выключены")
+		     (cond ((if cached (eq t muted) (max--muted-p max--live-profile id)) "Выключены")
 			   ((eq :false muted) "Включены") (t "—"))
 		     (gethash "last_message_at" chat) (gethash "kind" chat)
 		     (max--dialog-partner chat)))))
@@ -369,15 +381,48 @@ Count only incoming messages after THROUGH, including live arrivals."
 	     (max--remember-preview (car ids) hit t))))
        (max--print-chat-list)))))
 
+(defun max--start-chat-list ()
+  "Display locally recorded chats while waiting for a fresh list."
+  (setq max--list-status "Загрузка чатов…")
+  (max--print-chat-list)
+  (max--cli-list
+   '("chats" "list" "--all" "--offline")
+   (lambda (items)
+     (when items
+       (setq max--chat-entries (mapcar (lambda (chat) (max--chat-row chat t)) items)
+	     max--list-status "Архив · обновление…")
+       (max--print-chat-list))
+     (max--refresh-chat-list))
+   ;; A new WireCat profile may not have an archive yet.
+   (lambda (_detail _partial) (max--refresh-chat-list))))
+
+(defun max--chat-list-failed (detail partial)
+  "Show DETAIL and merge PARTIAL chats without losing previously loaded rows."
+  (when partial
+    (let ((rows (mapcar #'max--chat-row partial))
+	  (received (make-hash-table :test #'equal)))
+      (dolist (row rows) (puthash (car row) t received))
+      (setq max--chat-entries
+	    (append rows (seq-remove (lambda (entry) (gethash (car entry) received))
+				     max--chat-entries)))))
+  (setq max--list-status
+	(concat (if max--chat-entries "Данные могут быть устаревшими. " "")
+		(max--one-line detail 160) " · g — повторить"))
+  (max--print-chat-list)
+  (message "MAX: %s" max--list-status))
+
 (defun max--refresh-chat-list ()
   "Fetch chats and display them before reading any archive excerpts."
-  (max--cli-list
-   '("chats" "list" "--all")
-   (lambda (items)
-     (setq max--chat-entries (mapcar #'max--chat-row items))
-     (max--flush-notifications max--live-profile)
-     (max--print-chat-list)
-     (if items (max--archive-previews) (message "MAX: список диалогов пуст")))))
+  (unless max--pending-request
+    (max--cli-list
+     '("chats" "list" "--all")
+     (lambda (items)
+       (setq max--chat-entries (mapcar #'max--chat-row items)
+	     max--list-status nil)
+       (max--flush-notifications max--live-profile)
+       (max--print-chat-list)
+       (when items (max--archive-previews)))
+     #'max--chat-list-failed)))
 
 (defun max--demo-history (id)
   "Return local demo messages for ID in WireCat format."
