@@ -8,6 +8,62 @@
 
 (require 'notifications nil t)
 
+(defcustom max-notification-sound nil
+  "Sound for new message notifications.
+Nil keeps the desktop's default.  Use `silent' to request silence,
+`bell' for the Emacs bell, or a local audio file.  Relative paths
+are resolved under `user-emacs-directory'.  Preview with
+`max-test-notification-sound'."
+  :type '(choice (const :tag "Как в системе" nil)
+		 (const :tag "Без звука" silent)
+		 (const :tag "Сигнал Emacs" bell)
+		 (file :tag "Звуковой файл" :must-match t))
+  :group 'max)
+
+(defvar max--sound-process nil
+  "Current notification player, to avoid overlapping sounds.")
+
+(defun max-customize-notification-sound ()
+  "Choose the sound for incoming MAX messages."
+  (interactive)
+  (customize-option 'max-notification-sound))
+
+(defun max--sound-command (name)
+  "Return a local audio player command for sound file NAME."
+  (let ((file (expand-file-name name user-emacs-directory)))
+    (unless (and (not (file-remote-p file)) (file-regular-p file) (file-readable-p file))
+      (user-error "Выбери доступный локальный звуковой файл"))
+    (let ((player (seq-find #'executable-find '("mpv" "paplay" "pw-play" "afplay" "aplay"))))
+      (unless player (user-error "Для звука нужен mpv, paplay, pw-play, afplay или aplay"))
+      (if (equal player "mpv")
+	  (list player "--no-config" "--no-video" "--no-ytdl" "--load-scripts=no"
+		"--autoload-files=no" "--demuxer=lavf" "--demuxer-lavf-o=protocol_whitelist=file"
+		"--" file)
+	(list player file)))))
+
+(defun max--play-notification-sound ()
+  "Play the selected MAX sound without blocking the message stream."
+  (pcase max-notification-sound
+    ('bell (ding t))
+    ((pred stringp)
+     (unless (and max--sound-process (process-live-p max--sound-process))
+       (setq max--sound-process
+	     (make-process
+	      :name "max-notification-sound" :buffer nil :noquery t :connection-type 'pipe
+	      :command (max--sound-command max-notification-sound)
+	      :sentinel (lambda (process _event)
+			  (when (and (eq (process-status process) 'exit)
+				     (not (zerop (process-exit-status process))))
+			    (message "MAX: не удалось воспроизвести звук уведомления")))))))))
+
+(defun max-test-notification-sound ()
+  "Preview the selected MAX sound without sending a message."
+  (interactive)
+  (pcase max-notification-sound
+    ('nil (message "MAX: звук определяют системные уведомления"))
+    ('silent (message "MAX: звук отключён"))
+    (_ (max--play-notification-sound))))
+
 (defvar-local max--pending-notifications nil)
 (defvar max--mutes (make-hash-table :test #'equal))
 (defvar max--recent-events (make-hash-table :test #'equal))
@@ -20,9 +76,14 @@
   "Show a notification for a new message in CHAT-TITLE."
   (let ((body (if chat-title (format "Новое сообщение · %s" chat-title)
 		"Новое сообщение")))
+    (condition-case err
+	(max--play-notification-sound)
+      (error (message "MAX: %s" (error-message-string err))))
     (unless (and (fboundp 'notifications-notify)
-		 (ignore-errors (notifications-notify :app-name "MAX"
-						      :title "MAX" :body (xml-escape-string body))))
+		 (ignore-errors
+		   (notifications-notify :app-name "MAX" :title "MAX"
+					 :body (xml-escape-string body)
+					 :suppress-sound (and max-notification-sound t))))
       (message "MAX: %s" body))))
 
 (defun max--watch-refresh (process)

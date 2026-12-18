@@ -13,6 +13,7 @@
 			   ("/" "Фильтр чатов" max-search-chats)
 			   ("g" "Обновить список" max-refresh)
 			   ("A" "Внешний вид" max-customize-appearance)
+			   ("N" "Звук уведомлений" max-customize-notification-sound)
 			   ("q" "Выйти из MAX" max-quit)]
 			  ["Фильтры"
 			   ("u" "Непрочитанные" max-show-unread)
@@ -54,6 +55,7 @@
 			   ("M->" "В конец" max-latest-messages)
 			   ("g" "Обновить" max-refresh)
 			   ("A" "Внешний вид" max-customize-appearance)
+			   ("N" "Звук уведомлений" max-customize-notification-sound)
 			   ("q" "Закрыть" quit-window)]])
 
 (defun max--compose-delivery-p ()
