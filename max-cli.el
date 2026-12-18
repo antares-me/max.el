@@ -54,17 +54,23 @@ FAILURE can receive the error and partial list data instead of CALLBACK."
   "Run WireCat with ARGUMENTS and pass the JSON response to CALLBACK.
 Call CLEANUP after the process finishes, including on failure.
 Optional FAILURE handles errors and any partial list returned by WireCat."
+  (let ((program (or (executable-find max-cli-program)
+		     (user-error "WireCat MAX CLI не найден: %s" max-cli-program))))
+    (max--start-request
+     (append (list program max--live-profile "--json" "--no-input" "--no-record") arguments)
+     callback cleanup failure)))
+
+(defun max--start-request (command callback &optional cleanup failure)
+  "Run COMMAND with the same CALLBACK, CLEANUP and FAILURE as `max--cli-request'."
   (unless max--pending-request
-    (let ((program (or (executable-find max-cli-program)
-		       (user-error "WireCat MAX CLI не найден: %s" max-cli-program)))
-	  (target (current-buffer))
+    (let ((target (current-buffer))
 	  (output (generate-new-buffer " *max-cli-output*"))
 	  (errors (generate-new-buffer " *max-cli-errors*")))
       (condition-case err
 	  (setq max--pending-request
 		(make-process
 		 :name "max-cli"
-		 :command (append (list program max--live-profile "--json" "--no-input" "--no-record") arguments)
+		 :command command
 		 :buffer output :stderr errors
 		 :connection-type 'pipe :coding 'utf-8-unix :noquery t
 		 :sentinel
@@ -90,15 +96,15 @@ If supplied, FAILURE receives an error string and any partial items."
        (funcall callback (append items nil))))
    nil failure))
 
-(defun max--cli-item (arguments callback)
-  "Pass the single result item for ARGUMENTS to CALLBACK."
+(defun max--cli-item (arguments callback &optional failure)
+  "Pass the result item for ARGUMENTS to CALLBACK, or errors to FAILURE."
   (max--available)
-  (max--cli-request
-   arguments
-   (lambda (response)
-     (let ((item (gethash "item" response)))
-       (unless (hash-table-p item) (error "Неожиданный ответ WireCat"))
-       (funcall callback item)))))
+  (let ((success (lambda (response)
+		   (let ((item (gethash "item" response)))
+		     (unless (hash-table-p item) (error "Неожиданный ответ WireCat"))
+		     (funcall callback item)))))
+    (if failure (max--cli-request arguments success nil failure)
+      (max--cli-request arguments success))))
 
 (provide 'max-cli)
 ;;; max-cli.el ends here

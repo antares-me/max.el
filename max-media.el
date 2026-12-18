@@ -7,6 +7,13 @@
 (require 'browse-url)
 (require 'goto-addr)
 
+(declare-function max--fetch-contact "max-root" (profile id))
+
+(defconst max--video-helper
+  (expand-file-name "max-video.mjs"
+		    (file-name-directory (file-truename (or (locate-library "max-media.el")
+							    load-file-name buffer-file-name)))))
+
 (defcustom max-photo-previews t
   "Automatically preview small photos from the MAX image host."
   :type 'boolean :group 'max)
@@ -181,6 +188,11 @@
 
 (defconst max--media-kinds '("photo" "video" "file" "voice"))
 
+(defun max--viewable-p (att)
+  "Whether ATT has an action in `max-view-attachment'."
+  (let ((kind (gethash "kind" att)))
+    (or (member kind max--media-kinds) (member kind '("poll" "contact")))))
+
 (defun max--attachment-label (att)
   "Make a compact label for ATT with its name and size when known."
   (let* ((kind (gethash "kind" att))
@@ -211,12 +223,13 @@
   (let ((kind (gethash "kind" att))
 	(label (max--attachment-label att))
 	(url (gethash "url" att)))
-    (when (or (equal kind "poll") (member kind max--media-kinds))
+    (when (max--viewable-p att)
       (add-text-properties
        0 (length label)
        (list 'button t 'category 'default-button 'max-attachment att
 	     'face 'link 'keymap button-map 'mouse-face 'highlight 'follow-link t
-	     'help-echo "RET — открыть, w — сохранить вложения"
+	     'help-echo (if (member kind max--media-kinds)
+			    "RET — открыть, w — сохранить вложения" "RET — открыть")
 	     'action (lambda (button)
 		       (goto-char (button-start button))
 		       (max-view-attachment))) label))
@@ -233,8 +246,9 @@
   (seq-filter (lambda (att) (member (gethash "kind" att) max--media-kinds))
 	      (append (gethash "attachments" item) nil)))
 
-(defun max--download (id directory callback)
-  "Save all attachments of ID under DIRECTORY and pass files to CALLBACK."
+(defun max--download (id directory callback &optional failure)
+  "Save attachments of ID under DIRECTORY and pass files to CALLBACK.
+Report errors to FAILURE when supplied."
   (max--require-live-chat)
   (when (file-remote-p directory) (user-error "Выбери локальную папку"))
   (max--cli-item
@@ -245,7 +259,8 @@
        (unless files (user-error "Нет сохранённых файлов"))
        (when (eq :false (gethash "complete" item))
 	 (user-error "Часть вложений не скачалась. Проверь %s" directory))
-       (funcall callback files)))))
+       (funcall callback files)))
+   failure))
 
 (defun max-save-attachments ()
   "Download all files of the current message to a local directory."
@@ -275,6 +290,25 @@
 	(setq max--result-profile profile)))
     (pop-to-buffer buffer)))
 
+(defun max--show-shared-contact (att)
+  "Display ATT's shared card even when it has no associated MAX account."
+  (let* ((contact (gethash "contact" att))
+	 (name (or (and contact (gethash "name" contact)) (gethash "name" att)
+		   (gethash "title" att) "Контакт"))
+	 (user-id (and contact (gethash "user_id" contact)))
+	 (id (and user-id (format "%s" user-id)))
+	 (profile max--live-profile))
+    (max--show-details
+     "прикреплённый контакт"
+     (concat (propertize (max--one-line name) 'face 'bold) "\n\n"
+	     (if (and id (string-match-p (rx string-start (+ digit) string-end) id))
+		 (concat "ID " id "\n\n"
+			 (propertize "Открыть профиль MAX" 'button t 'category 'default-button
+				     'keymap button-map 'face 'link 'mouse-face 'highlight
+				     'follow-link t 'action (lambda (_button)
+							      (max--fetch-contact profile id))))
+	       "В карточке нет ID пользователя MAX.")))))
+
 (defun max--poll-text (poll)
   "Render the question and vote counts in POLL."
   (concat (gethash "question" poll) (if (eq t (gethash "closed" poll)) " (закрыт)" "")
@@ -300,23 +334,63 @@
     (add-hook 'change-major-mode-hook #'max--clear-media nil t))
   (make-temp-file (expand-file-name "msg-" max--media-directory) t))
 
-(defun max--view-file (file kind)
-  "Show downloaded photo FILE or play media of KIND."
+(defun max--view-file (file kind &optional stream)
+  "Show downloaded FILE of KIND, or play a signed HTTPS video STREAM."
   (if (equal kind "photo")
       (let* ((type (image-type-from-file-header file))
 	     (image (and (memq type '(png gif jpeg webp))
 			 (create-image file type nil :max-width 900 :max-height 700))))
 	(unless image (user-error "Не удалось показать фото. Сохрани его через w"))
 	(max--show-details "фото" (propertize "[Фото]" 'display image)))
-    (make-process :name "max-player" :noquery t :buffer nil
-		  :command (append (list "mpv" "--no-config" "--no-ytdl" "--demuxer=lavf" "--demuxer-lavf-o=protocol_whitelist=file"
-					 "--load-scripts=no" "--autoload-files=no")
-				   (when (equal kind "voice") '("--no-video"))
-				   (list "--" file))
-		  :sentinel (lambda (proc _)
-			      (when (and (eq (process-status proc) 'exit)
-					 (/= 0 (process-exit-status proc)))
-				(message "MAX: mpv не смог воспроизвести запись"))))))
+    (when (and stream (not (and (max--web-url-p stream) (string-prefix-p "https://" stream))))
+      (user-error "Некорректная ссылка на видео"))
+    (let ((player
+	   (make-process
+	    :name "max-player" :noquery t :buffer nil :connection-type 'pipe
+	    :command (append '("mpv" "--no-config" "--no-ytdl" "--demuxer=lavf"
+			       "--load-scripts=no" "--autoload-files=no")
+			     (when (equal kind "voice") '("--no-video"))
+			     (if stream
+				 '("--demuxer-lavf-o=protocol_whitelist=[https,tls,tcp,crypto]"
+				   "--referrer=https://web.max.ru/" "--playlist=-")
+			       (list "--demuxer-lavf-o=protocol_whitelist=file" "--" file)))
+	    :sentinel (lambda (proc _)
+			(when (and (eq (process-status proc) 'exit)
+				   (/= 0 (process-exit-status proc)))
+			  (message "MAX: mpv не смог воспроизвести запись"))))))
+      ;; Keep signed URLs out of process arguments and the command history.
+      (when stream
+	(process-send-string player (concat "#EXTM3U\n" stream "\n"))
+	(process-send-eof player)))))
+
+(defun max--view-downloaded (entry kind dir)
+  "Open ENTRY only when it matches KIND and is a regular file inside DIR."
+  (let ((file (and (hash-table-p entry) (gethash "path" entry))))
+    (unless (and (stringp file) (equal (gethash "kind" entry) kind)
+		 (not (file-remote-p file)) (file-in-directory-p file dir) (file-regular-p file))
+      (user-error "Не удалось сопоставить вложения. Сохрани их через w"))
+    (max--view-file file kind)))
+
+(defun max--video-fallback (id dir forwarded index)
+  "Open video INDEX from message ID, using DIR for local copies.
+When FORWARDED is non-nil, look inside the forwarded message."
+  (let ((node (executable-find "node"))
+	(program (executable-find max-cli-program)))
+    (if (not (and node program (file-readable-p max--video-helper)))
+	(message "MAX: для этого видео нужны Node.js, @wirecat/max-cli и max-video.mjs")
+      (message "MAX: запрашиваю варианты воспроизведения видео…")
+      (max--start-request
+       (list node (file-truename max--video-helper) (file-truename program)
+	     max--live-profile max--chat-id id
+	     (if forwarded "forward" "direct") (number-to-string index) dir)
+       (lambda (response)
+	 (let* ((item (gethash "item" response))
+		(stream (gethash "stream" item))
+		(external (gethash "external" item)))
+	   (cond (stream (max--view-file nil "video" stream))
+		 ((max--web-url-p external)
+		  (max--show-details "видео" (max--link-text "Открыть видео в браузере" external)))
+		 (t (max--view-downloaded item "video" dir)))))))))
 
 (defun max-view-attachment ()
   "Open the attachment at point or choose one from the current message."
@@ -325,9 +399,11 @@
   (max--available)
   (let* ((id (max--message-id-at-point))
 	 (item (max--item-at-point))
-	 (media (max--media-list item))
-	 (all (seq-filter (lambda (att) (or (memq att media) (equal (gethash "kind" att) "poll")))
-			  (append (gethash "attachments" item) nil)))
+	 (forward (and (zerop (length (gethash "attachments" item)))
+		       (gethash "forwarded_from" item)))
+	 (source (or forward item))
+	 (media (max--media-list source))
+	 (all (seq-filter #'max--viewable-p (append (gethash "attachments" source) nil)))
 	 (choices (cl-loop for att in all for i from 1
 			   collect (cons (format "%d. %s" i (max--attachment-label att)) att)))
 	 (att (or (get-text-property (point) 'max-attachment)
@@ -336,6 +412,7 @@
 	 (kind (and att (gethash "kind" att))))
     (cond
      ((null att) (user-error "Нет доступных вложений"))
+     ((equal kind "contact") (max--show-shared-contact att))
      ((equal kind "poll")
       (max--cli-item (list "polls" "show" "--" max--chat-id id)
 		     (lambda (poll) (max--show-details "опрос" (max--poll-text poll)))))
@@ -344,18 +421,29 @@
       (if (equal kind "photo")
 	  (unless (display-images-p) (user-error "Нужен графический Emacs. Сохранить — w"))
 	(unless (executable-find "mpv") (user-error "Нужен mpv. Сохранить — w")))
-      (let ((dir (max--media-temp-dir))
-	    (index (cl-position att media)))
-	(max--download
-	 id dir
-	 (lambda (files)
-	   (let* ((entry (nth index files))
-		  (file (and entry (gethash "path" entry))))
-	     (unless (and (= (length files) (length media))
-			  (equal (gethash "kind" entry) kind)
-			  file (file-regular-p file) (file-in-directory-p file dir))
-	       (user-error "Не удалось сопоставить вложения. Сохрани их через w"))
-	     (max--view-file file kind)))))))))
+      (let* ((dir (max--media-temp-dir))
+	     (index (cl-position att media))
+	     (video (equal kind "video"))
+	     (fallback (lambda ()
+			 (max--video-fallback
+			  id dir forward
+			  (cl-count "video" media :end index :key (lambda (a) (gethash "kind" a))
+				    :test #'equal)))))
+	(unless index (user-error "Вложение изменилось. Обнови чат через g"))
+	(if (and video forward)
+	    (funcall fallback)
+	  (max--download
+	   id dir
+	   (lambda (files)
+	     (cond ((= (length files) (length media))
+		    (max--view-downloaded (nth index files) kind dir))
+		   (video (funcall fallback))
+		   (t (user-error "Не удалось сопоставить вложения. Сохрани их через w"))))
+	   (when video
+	     (lambda (reason _partial)
+	       (if (string-match-p "has no file to download\\|Нет сохранённых файлов" reason)
+		   (funcall fallback)
+		 (message "MAX: %s" reason)))))))))))
 
 (defun max-transcribe-voice ()
   "Ask WireCat to transcribe a voice message with a local speech model."
